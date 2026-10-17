@@ -1,0 +1,9 @@
+// Copy to Config.xcconfig (or let scripts/watch.sh generate it from .env).
+// Note: xcconfig treats "//" as a comment, so only the host goes here; the app adds https://.
+DEVELOPMENT_TEAM = ABCDE12345
+# Replace this. scripts/watch.sh rejects com.example.semaphore.watch. project.yml reads $(SEMAPHORE_BUNDLE_ID).
+SEMAPHORE_BUNDLE_ID = com.example.semaphore.watch
+SEMAPHORE_HOST = semaphore.example.com
+SEMAPHORE_TOKEN = paste-RELAY_BEARER_TOKEN-here
+SEMAPHORE_CF_ID =
+SEMAPHORE_CF_SECRET =

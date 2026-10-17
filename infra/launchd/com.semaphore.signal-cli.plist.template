@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.semaphore.signal-cli</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__SIGNAL_CLI__</string>
+    <string>--trust-new-identities</string>
+    <string>always</string>
+    <string>daemon</string>
+    <string>--http</string>
+    <string>127.0.0.1:__SIGNAL_CLI_PORT__</string>
+    <string>--receive-mode</string>
+    <string>on-connection</string>
+    <string>--no-receive-stdout</string>
+    <string>--ignore-stories</string>
+    <string>--sse-keepalive-interval</string>
+    <string>10</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__BREW_PREFIX__/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>__HOME__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>__REPO__/data/logs/signal-cli.log</string>
+  <key>StandardErrorPath</key>
+  <string>__REPO__/data/logs/signal-cli.log</string>
+</dict>
+</plist>
