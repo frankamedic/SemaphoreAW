@@ -7,6 +7,12 @@ struct ComposeBar: View {
 
     @Environment(AppStore.self) private var store
     @State private var draft = ""
+    /// New identity after a clear, so watchOS shows the empty field instead of the previous buffer.
+    @State private var fieldGeneration = 0
+    /// Snapshot to clear once the text-input modal closes, if a send already succeeded while it was open.
+    @State private var pendingClear: String?
+    @State private var sendGeneration = 0
+    @FocusState private var fieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -30,8 +36,14 @@ struct ComposeBar: View {
             }
 
             TextField("Message", text: $draft)
+                .id(fieldGeneration)
+                .focused($fieldFocused)
                 .submitLabel(.send)
                 .onSubmit { send(draft) }
+                .onChange(of: fieldFocused) { _, focused in
+                    guard !focused else { return }
+                    applyPendingClear()
+                }
 
             if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button {
@@ -63,12 +75,42 @@ struct ComposeBar: View {
         }
     }
 
+    /// watchOS writes the submitted string back onto the binding after `onSubmit`, so clearing
+    /// `draft` in the submit handler does not stick. Wait for the relay, then clear only if this
+    /// send succeeded and the field still holds the text it had when the send started.
     private func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let snapshot = draft
         let quote = quoting
-        quoting = nil
+        pendingClear = nil
+        sendGeneration += 1
+        let generation = sendGeneration
+        Task { @MainActor in
+            let accepted = await store.sendText(trimmed, in: conversationId, quote: quote)
+            guard generation == sendGeneration else { return }
+            guard accepted else { return }
+            if quoting?.id == quote?.id {
+                quoting = nil
+            }
+            guard draft == snapshot, snapshot.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+            if fieldFocused {
+                pendingClear = snapshot
+                return
+            }
+            clearField()
+        }
+    }
+
+    private func applyPendingClear() {
+        guard let pending = pendingClear else { return }
+        pendingClear = nil
+        guard draft == pending else { return }
+        clearField()
+    }
+
+    private func clearField() {
         draft = ""
-        Task { await store.sendText(trimmed, in: conversationId, quote: quote) }
+        fieldGeneration += 1
     }
 }

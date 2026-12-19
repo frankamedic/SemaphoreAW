@@ -242,32 +242,38 @@ final class AppStore {
 
     // MARK: - Sending
 
-    func sendText(_ text: String, in convId: String, quote: Message? = nil) async {
+    /// `false` when the relay did not accept the message. The compose field uses that to decide whether to clear.
+    @discardableResult
+    func sendText(_ text: String, in convId: String, quote: Message? = nil) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         let clientId = UUID().uuidString.lowercased()
         let q = quote.map { Quote(ts: $0.ts, authorName: $0.outgoing ? "You" : ($0.authorName ?? ""), text: $0.body) }
         let local = Message.local(convId: convId, body: trimmed, clientId: clientId, quote: q)
         if let quote { pendingQuoteIds[clientId] = quote.id }
         upsertMessage(local)
         bumpPreview(convId, preview: "You: " + trimmed, ts: local.ts)
-        await deliverText(local)
+        return await deliverText(local)
     }
 
-    private func deliverText(_ local: Message) async {
-        guard let client, let clientId = local.clientId else { return }
+    @discardableResult
+    private func deliverText(_ local: Message) async -> Bool {
+        guard let client, let clientId = local.clientId else { return false }
         setStatus("sending", messageId: local.id, convId: local.convId)
+        var accepted = false
         do {
             let sent = try await client.sendText(convId: local.convId, text: local.body, quoteId: pendingQuoteIds[clientId], clientId: clientId)
             pendingQuoteIds[clientId] = nil
             upsertMessage(sent)
             WKInterfaceDevice.current().play(.success)
+            accepted = true
         } catch {
             setStatus("failed", messageId: local.id, convId: local.convId)
             lastError = error.localizedDescription
             WKInterfaceDevice.current().play(.failure)
         }
         scheduleSave()
+        return accepted
     }
 
     func sendVoice(fileURL: URL, durationMs: Int, in convId: String) async {
