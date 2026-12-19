@@ -17,6 +17,7 @@ You run the relay on a Mac you leave on. The watch reaches it at a hostname you 
 | Set it up from scratch on a Mac | [docs/SETUP.md](docs/SETUP.md) |
 | Recover after the Mac, a key or the repo is lost | [docs/DISASTER-RECOVERY.md](docs/DISASTER-RECOVERY.md) |
 | Change something and rebuild | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) |
+| Know what to restart after a change | [docs/WHAT-TO-RESTART.md](docs/WHAT-TO-RESTART.md) |
 | Keep it running, fix a problem | [docs/RUNBOOK.md](docs/RUNBOOK.md) |
 | Record your own deployment identifiers | [docs/DEPLOYMENT-RECORD.md](docs/DEPLOYMENT-RECORD.md) (blank template; keep the filled copy private) |
 | Know why it's designed this way | [PLAN.md](PLAN.md) |
