@@ -7,6 +7,8 @@ struct ThreadView: View {
     @State private var quoting: Message?
     @State private var actionTarget: Message?
     @State private var showActions = false
+    @State private var reactionTarget: Message?
+    @State private var showReactions = false
     @State private var showVoice = false
     @State private var loadingOlder = false
 
@@ -83,6 +85,16 @@ struct ThreadView: View {
         .sheet(isPresented: $showVoice) {
             VoiceRecordView(conversationId: conversationId)
         }
+        .confirmationDialog("React", isPresented: $showReactions, titleVisibility: .visible, presenting: reactionTarget) { message in
+            ForEach(Self.reactionEmojis, id: \.self) { emoji in
+                Button(message.mineReaction == emoji ? "\(emoji) Remove" : emoji) {
+                    Task { await store.react(emoji, to: message) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            EmptyView()
+        }
         .confirmationDialog("Message", isPresented: $showActions, presenting: actionTarget) { message in
             if message.isLocal && message.isFailed {
                 Button("Retry") { Task { await store.retry(message) } }
@@ -108,35 +120,27 @@ struct ThreadView: View {
     /// Signal iOS quick reactions. A custom emoji picker is not offered.
     private static let reactionEmojis = ["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"]
 
-    /// System long-press menu. A custom long-press gesture would compete with scrolling.
+    /// watchOS only presents a context menu attached to the top-level view, so a menu on
+    /// each bubble never opens and no reaction is sent. Long press uses the same
+    /// confirmation dialog as reply/retry. The tap recognizer is what lets the scroll view
+    /// keep the drag; a raw LongPressGesture would take it.
     @ViewBuilder
     private func messageRow(_ message: Message) -> some View {
-        let bubble = MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
+        MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
             .id(message.id)
             .contentShape(Rectangle())
-        if canReact(message) {
-            bubble
-                .contextMenu { reactionMenu(message) }
-                .onTapGesture { tapped(message) }
-        } else {
-            bubble
-                .onTapGesture { tapped(message) }
-        }
+            .onTapGesture { tapped(message) }
+            .onLongPressGesture(minimumDuration: 0.5) { react(message) }
     }
 
     private func canReact(_ message: Message) -> Bool {
         !message.deleted && !message.isLocal && !message.isSending
     }
 
-    @ViewBuilder
-    private func reactionMenu(_ message: Message) -> some View {
-        ForEach(Self.reactionEmojis, id: \.self) { emoji in
-            Button {
-                Task { await store.react(emoji, to: message) }
-            } label: {
-                Text(message.mineReaction == emoji ? "\(emoji) Remove" : emoji)
-            }
-        }
+    private func react(_ message: Message) {
+        guard canReact(message) else { return }
+        reactionTarget = message
+        showReactions = true
     }
 
     private func tapped(_ message: Message) {

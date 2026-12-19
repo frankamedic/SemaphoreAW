@@ -16,6 +16,8 @@ export class MockSignalCli {
   registered = new Map<string, string>(); // number -> uuid
   nextTimestamp = 1_790_000_000_000;
   failSend: { code: number; message: string } | null = null;
+  /** When set, sendReaction returns this results array instead of throwing. */
+  reactionResults: { type: string }[] | null = null;
   linkResolver: ((v: { number: string; aci: string }) => void) | null = null;
   lastEventIdHeaders: (string | null)[] = [];
   private events: { id: string; data: string }[] = [];
@@ -149,7 +151,7 @@ export class MockSignalCli {
         if (!params.recipient && !params.groupId && !params.noteToSelf) {
           throw Object.assign(new Error("recipient, groupId, or noteToSelf required"), { code: -32602 });
         }
-        return { timestamp: ++this.nextTimestamp, results: [] };
+        return { timestamp: ++this.nextTimestamp, results: this.reactionResults ?? [] };
       }
       case "listContacts":
         this.needAccount(params);

@@ -34,6 +34,15 @@ function friendlySignalError(e: unknown): string {
   return "Couldn't reach signal-cli on the Mac.";
 }
 
+function reactionRejected(results: { type?: string }[]): string {
+  const types = results.map((r) => r.type ?? "");
+  if (types.includes("IDENTITY_FAILURE")) return "Failed to send message due to untrusted identities";
+  if (types.includes("RATE_LIMIT_FAILURE")) return "Failed to send message due to rate limiting";
+  if (types.includes("UNREGISTERED_FAILURE")) return "This person isn't on Signal anymore.";
+  if (types.includes("NETWORK_FAILURE")) return "Network failure sending the reaction";
+  return "Signal didn't accept the reaction.";
+}
+
 /** One grapheme cluster. Signal reactions are a single emoji; `❤️` counts as one. */
 function singleEmoji(input: string): string {
   const emoji = input.trim();
@@ -174,7 +183,7 @@ export class Outbox {
     const glyph = singleEmoji(emoji);
     const targetAuthor = msg.author === "self" ? (this.store.selfUuid ?? this.store.selfNumber) : msg.author;
     if (!targetAuthor || targetAuthor === "unknown") throw new HttpError(400, "Can't react to this message");
-    let res: { timestamp: number };
+    let res: { timestamp: number; results?: { type?: string }[] };
     try {
       res = await this.signal.sendReaction({
         ...this.target(conv),
@@ -183,6 +192,12 @@ export class Outbox {
         targetTimestamp: msg.ts,
         remove,
       });
+      // signal-cli 0.14 throws when nothing was delivered. A 200 that still lists only
+      // failures must not be stored as if the other person received the reaction.
+      const results = res.results ?? [];
+      if (results.length && !results.some((r) => r.type === "SUCCESS")) {
+        throw new SignalRpcError(-1, reactionRejected(results));
+      }
     } catch (e) {
       log.warn("reaction failed", { conv: conv.id, err: errMsg(e) });
       throw new HttpError(502, friendlySignalError(e));

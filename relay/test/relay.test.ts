@@ -483,15 +483,14 @@ describe("reactions", () => {
     const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "❤️" } });
     expect(r.status).toBe(200);
     const call = mock.callsOf("sendReaction").at(-1)!;
-    expect(call.params).toMatchObject({
+    // Exact signal-cli 0.14 JSON-RPC body: recipient (not an array), ACI targetAuthor, Signal timestamp in ms.
+    expect(call.params).toEqual({
       account: SELF.number,
       recipient: ALICE.uuid,
       emoji: "❤️",
       targetAuthor: ALICE.uuid,
       targetTimestamp: ts,
     });
-    expect(call.params.remove).toBeUndefined();
-    expect(call.params.groupId).toBeUndefined();
     expect(ctx.store.getReaction(msgId, "self")).toMatchObject({ emoji: "❤️" });
     expect(r.body.message.reactions).toEqual([{ emoji: "❤️", authorName: "You", mine: true }]);
     const sync = await j(`/v1/sync?cursor=${beforeSeq}`);
@@ -534,9 +533,13 @@ describe("reactions", () => {
     const convId = groupConvId();
     const r = await j(`/v1/conversations/${convId}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😮" } });
     expect(r.status).toBe(200);
-    const params = mock.callsOf("sendReaction").at(-1)!.params;
-    expect(params).toMatchObject({ groupId: GROUP.id, emoji: "😮", targetAuthor: BOB.uuid, targetTimestamp: ts });
-    expect(params.recipient).toBeUndefined();
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toEqual({
+      account: SELF.number,
+      groupId: GROUP.id,
+      emoji: "😮",
+      targetAuthor: BOB.uuid,
+      targetTimestamp: ts,
+    });
     expect(ctx.store.getReaction(msgId, "self")!.emoji).toBe("😮");
     expect(r.body.message.reactions).toEqual([{ emoji: "😮", authorName: "You", mine: true }]);
   });
@@ -547,13 +550,29 @@ describe("reactions", () => {
     const msgId = sent.body.message.id as string;
     const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "🙏" } });
     expect(r.status).toBe(200);
-    expect(mock.callsOf("sendReaction").at(-1)!.params).toMatchObject({
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toEqual({
+      account: SELF.number,
       recipient: ALICE.uuid,
       emoji: "🙏",
       targetAuthor: SELF.aci,
       targetTimestamp: sent.body.message.ts,
     });
     expect(r.body.message.reactions).toEqual([{ emoji: "🙏", authorName: "You", mine: true }]);
+  });
+
+  test("a reaction addressed only by phone number still attaches to the ACI-keyed message", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "number alias"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const env = reaction(ALICE, nextTs(), "👍", { uuid: ALICE.uuid, number: ALICE.number }, ts);
+    env.dataMessage.reaction.targetAuthorUuid = null as unknown as string;
+    env.dataMessage.reaction.targetAuthor = ALICE.number;
+    mock.emit(env);
+    await waitFor(() => !!ctx.store.getReaction(msgId, ALICE.uuid));
+    const { body } = await j(`/v1/conversations/u_${ALICE.uuid}/messages`);
+    const row = body.messages.find((m: any) => m.id === msgId);
+    expect(row.reactions).toEqual([{ emoji: "👍", authorName: "Alice Smith", mine: false }]);
   });
 
   test("a failed RPC stores no reaction", async () => {
@@ -569,6 +588,22 @@ describe("reactions", () => {
       expect((ctx.db.query("SELECT COUNT(*) AS n FROM reactions WHERE msg_id = ?").get(msgId) as any).n).toBe(0);
     } finally {
       mock.failSend = null;
+    }
+  });
+
+  test("an in-band signal-cli failure result stores no reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "in band"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    mock.reactionResults = [{ type: "NETWORK_FAILURE" }];
+    try {
+      const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "👎" } });
+      expect(r.status).toBe(502);
+      expect(r.body.error).toContain("Network failure");
+      expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+    } finally {
+      mock.reactionResults = null;
     }
   });
 });

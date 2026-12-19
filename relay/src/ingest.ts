@@ -2,7 +2,7 @@ import type { Notifier } from "./apns.ts";
 import { log } from "./log.ts";
 import type { Media } from "./media.ts";
 import type { ReceiveEvent } from "./signal.ts";
-import { type AttachmentInput, type ConvRow, normalizeUuid, previewForAttachments, type Store } from "./store.ts";
+import { type AttachmentInput, type ConvRow, isUuid, normalizeUuid, previewForAttachments, type Store } from "./store.ts";
 
 type Hooks = {
   /** A sender or group we have no contact/group info for: refresh contacts soon. */
@@ -105,8 +105,11 @@ export class Ingestor {
   }
 
   private onReaction(r: any, author: string, ts: number, gi: any, uuid: string | null, number: string | null, name: string | null, fromSelf: boolean) {
-    const targetAuthor = this.store.authorKey(r.targetAuthorUuid, r.targetAuthorNumber ?? r.targetAuthor);
-    const targetId = this.store.messageId(targetAuthor, r.targetSentTimestamp);
+    const targetId = this.reactionTargetId(r);
+    if (!targetId) {
+      log.warn("reaction target message not found", { targetSentTimestamp: r.targetSentTimestamp ?? null });
+      return;
+    }
     const ok = this.store.setReaction(targetId, author, r.emoji ?? "", ts, !!r.isRemove);
     if (!ok || r.isRemove || fromSelf) return;
     const target = this.store.getMessage(targetId);
@@ -218,6 +221,36 @@ export class Ingestor {
   }
 
   // ---------- helpers ----------
+
+  /**
+   * The message we stored may be keyed by ACI or by phone number. signal-cli's reaction
+   * envelope can carry either, so try both plus the contact book before giving up.
+   */
+  private reactionTargetId(r: any): string | null {
+    const ts = r.targetSentTimestamp;
+    if (typeof ts !== "number") return null;
+    const raw = typeof r.targetAuthor === "string" ? r.targetAuthor : null;
+    const uuid = normalizeUuid(r.targetAuthorUuid) ?? (raw && isUuid(raw) ? normalizeUuid(raw) : null);
+    const number = r.targetAuthorNumber ?? (raw && raw.startsWith("+") ? raw : null);
+    const keys = new Set<string>();
+    const add = (u: string | null, n: string | null) => keys.add(this.store.authorKey(u, n));
+    add(uuid, number);
+    if (uuid) {
+      add(uuid, null);
+      const booked = this.store.contactNumberForUuid(uuid);
+      if (booked) add(null, booked);
+    }
+    if (number) {
+      add(null, number);
+      const booked = this.store.contactUuidForNumber(number);
+      if (booked) add(booked, null);
+    }
+    for (const key of keys) {
+      const id = this.store.messageId(key, ts);
+      if (this.store.getMessage(id)) return id;
+    }
+    return null;
+  }
 
   private groupConvId(groupId: string) {
     return "g_" + groupId.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
