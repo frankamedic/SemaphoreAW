@@ -1,6 +1,6 @@
 # What to restart after a change
 
-All commands run on the Mac Studio in `~/Developer/semaphore`.
+All commands run on the Mac that hosts Semaphore, in your checkout (for example `~/Developer/semaphore`).
 
 | You changed… | Do this |
 |---|---|
