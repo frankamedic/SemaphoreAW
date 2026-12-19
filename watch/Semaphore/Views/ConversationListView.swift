@@ -25,6 +25,15 @@ struct ConversationListView: View {
                 NavigationLink(value: Route.conversation(conversation.id)) {
                     ConversationRow(conversation: conversation)
                 }
+                // Muted chats send no notifications; a muted group still notifies when you're @-mentioned.
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button {
+                        Task { await store.setMuted(conversation.id, muted: !conversation.muted) }
+                    } label: {
+                        Label(conversation.muted ? "Unmute" : "Mute", systemImage: conversation.muted ? "bell.fill" : "bell.slash.fill")
+                    }
+                    .tint(conversation.muted ? .blue : .gray)
+                }
             }
         }
         .navigationTitle("Signal")

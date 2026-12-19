@@ -387,6 +387,39 @@ describe("ingest + sync", () => {
     expect(pushes.length).toBe(before);
     await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: false } });
   });
+
+  test("a muted group pushes only when the message @-mentions you", async () => {
+    const convId = ctx.store.ensureGroupConv(GROUP.id, GROUP.name).id;
+    await j(`/v1/conversations/${convId}/mute`, { method: "POST", json: { muted: true } });
+    const before = pushes.length;
+
+    const quietTs = nextTs();
+    mock.emit(groupText(ALICE, quietTs, "nobody in particular"));
+    await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${quietTs}`));
+    const otherTs = nextTs();
+    mock.emit(groupText(ALICE, otherTs, "\uFFFC you in?", { mentions: [{ name: BOB.number, number: BOB.number, uuid: BOB.uuid, start: 0, length: 1 }] }));
+    await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${otherTs}`));
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+
+    const mentionTs = nextTs();
+    mock.emit(groupText(ALICE, mentionTs, "\uFFFC you in?", { mentions: [{ name: SELF.number, number: SELF.number, uuid: SELF.aci, start: 0, length: 1 }] }));
+    await waitFor(() => pushes.length === before + 1);
+    expect(pushes[pushes.length - 1].body.aps.alert.title).toBe(GROUP.name);
+
+    await j(`/v1/conversations/${convId}/mute`, { method: "POST", json: { muted: false } });
+  });
+
+  test("a muted 1:1 chat stays silent even with a mention", async () => {
+    await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: true } });
+    const before = pushes.length;
+    const ts = nextTs();
+    mock.emit(text(BOB, ts, "\uFFFC hey", { mentions: [{ name: SELF.number, number: SELF.number, uuid: SELF.aci, start: 0, length: 1 }] }));
+    await waitFor(() => !!ctx.store.getMessage(`${BOB.uuid}:${ts}`));
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+    await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: false } });
+  });
 });
 
 describe("sending", () => {

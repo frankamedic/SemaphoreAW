@@ -86,7 +86,8 @@ export class Ingestor {
     if (!inserted) return; // replayed event
 
     this.prefetch(id);
-    if (conv.muted) return;
+    // Same rule as Signal: a muted chat stays silent, except a muted group still alerts when someone @-mentions you.
+    if (conv.muted && !(conv.type === "group" && this.mentionsSelf(dm))) return;
     const senderName = this.store.authorDisplayName(author, name);
     const preview = body || previewForAttachments(atts);
     void this.notifier
@@ -215,8 +216,9 @@ export class Ingestor {
   /** Silent push so the watch can drop this conversation's delivered notifications. */
   private pushClear(convId: string, readThroughTs: number) {
     const conv = this.store.getConv(convId);
-    // Muted chats never got an alert. Don't send a clear for them either.
-    if (!conv || conv.muted) return;
+    // A muted 1:1 chat never got an alert, so there is nothing to clear.
+    // A muted group may have alerted for an @-mention, so it still gets the clear.
+    if (!conv || (conv.muted && conv.type !== "group")) return;
     void this.notifier.clearNotifications({ convId, readThroughTs }).catch((e) => log.warn("clear push failed", { err: String(e) }));
   }
 
@@ -285,6 +287,10 @@ export class Ingestor {
       text = previewForAttachments(q.attachments.map((a: any) => ({ mime: a.contentType ?? null, isVoice: false })));
     }
     return { ts: q.id, author, text: this.applyMentions(text, q.mentions) };
+  }
+
+  private mentionsSelf(dm: any): boolean {
+    return Array.isArray(dm?.mentions) && dm.mentions.some((m: any) => this.store.isSelf(m?.uuid, m?.number));
   }
 
   private applyMentions(text: string, mentions: any[] | undefined): string {
