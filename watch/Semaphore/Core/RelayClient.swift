@@ -63,6 +63,19 @@ final class RelayClient: @unchecked Sendable {
         return try await get("/v1/conversations/\(seg(convId))/messages", query: q)
     }
 
+    func react(convId: String, messageId: String, emoji: String, remove: Bool) async throws -> Message {
+        struct Body: Encodable {
+            var emoji: String
+            var remove: Bool
+        }
+        let env: MessageEnvelope = try await post(
+            "/v1/conversations/\(seg(convId))/messages/\(seg(messageId))/reaction",
+            json: Body(emoji: emoji, remove: remove),
+            timeout: 130
+        )
+        return env.message
+    }
+
     func sendText(convId: String, text: String, quoteId: String?, clientId: String) async throws -> Message {
         var body: [String: String] = ["text": text, "clientId": clientId]
         if let quoteId { body["quoteId"] = quoteId }
@@ -80,8 +93,8 @@ final class RelayClient: @unchecked Sendable {
         return try decode(MessageEnvelope.self, from: respData).message
     }
 
-    func markRead(convId: String) async throws {
-        let _: OKResponse = try await post("/v1/conversations/\(seg(convId))/read", json: [String: String]())
+    func markRead(convId: String) async throws -> ReadResult {
+        try await post("/v1/conversations/\(seg(convId))/read", json: [String: String]())
     }
 
     func setMuted(convId: String, muted: Bool) async throws -> Conversation {

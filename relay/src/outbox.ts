@@ -34,7 +34,28 @@ function friendlySignalError(e: unknown): string {
   return "Couldn't reach signal-cli on the Mac.";
 }
 
-/** Everything the watch can make happen on Signal: send text/voice, read receipts, new chats. */
+function reactionRejected(results: { type?: string }[]): string {
+  const types = results.map((r) => r.type ?? "");
+  if (types.includes("IDENTITY_FAILURE")) return "Failed to send message due to untrusted identities";
+  if (types.includes("RATE_LIMIT_FAILURE")) return "Failed to send message due to rate limiting";
+  if (types.includes("UNREGISTERED_FAILURE")) return "This person isn't on Signal anymore.";
+  if (types.includes("NETWORK_FAILURE")) return "Network failure sending the reaction";
+  return "Signal didn't accept the reaction.";
+}
+
+/** One grapheme cluster. Signal reactions are a single emoji; `❤️` counts as one. */
+function singleEmoji(input: string): string {
+  const emoji = input.trim();
+  if (!emoji) throw new HttpError(400, "emoji is required");
+  const graphemes =
+    typeof Intl !== "undefined" && "Segmenter" in Intl
+      ? [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(emoji)]
+      : [...emoji];
+  if (graphemes.length !== 1) throw new HttpError(400, "emoji must be a single emoji");
+  return emoji;
+}
+
+/** Everything the watch can make happen on Signal: send text/voice, reactions, read receipts, new chats. */
 export class Outbox {
   private inflight = new Map<string, Promise<MessageDTO>>();
 
@@ -150,8 +171,48 @@ export class Outbox {
     });
   }
 
-  /** Marks a conversation read locally, then sends read receipts (which also sync to your phone). */
-  markRead(convId: string): { marked: number; done: Promise<void> } {
+  /**
+   * Send or remove our reaction. signal-cli does not toggle: `remove` must be set to take one off.
+   * The RPC runs first; the row is written only after it succeeds, so a failure leaves no reaction.
+   */
+  async sendReaction(convId: string, msgId: string, emoji: string, remove: boolean): Promise<MessageDTO> {
+    const conv = this.conv(convId);
+    const msg = this.store.getMessage(msgId);
+    if (!msg || msg.conv_id !== conv.id) throw new HttpError(404, "Message not found");
+    if (msg.deleted) throw new HttpError(400, "That message was deleted");
+    const glyph = singleEmoji(emoji);
+    const targetAuthor = msg.author === "self" ? (this.store.selfUuid ?? this.store.selfNumber) : msg.author;
+    if (!targetAuthor || targetAuthor === "unknown") throw new HttpError(400, "Can't react to this message");
+    let res: { timestamp: number; results?: { type?: string }[] };
+    try {
+      res = await this.signal.sendReaction({
+        ...this.target(conv),
+        emoji: glyph,
+        targetAuthor,
+        targetTimestamp: msg.ts,
+        remove,
+      });
+      // signal-cli 0.14 throws when nothing was delivered. A 200 that still lists only
+      // failures must not be stored as if the other person received the reaction.
+      const results = res.results ?? [];
+      if (results.length && !results.some((r) => r.type === "SUCCESS")) {
+        throw new SignalRpcError(-1, reactionRejected(results));
+      }
+    } catch (e) {
+      log.warn("reaction failed", { conv: conv.id, err: errMsg(e) });
+      throw new HttpError(502, friendlySignalError(e));
+    }
+    this.store.setReaction(msg.id, "self", glyph, res.timestamp, remove);
+    return this.store.messageDTOs([this.store.getMessage(msg.id)!])[0];
+  }
+
+  /**
+   * Marks a conversation read locally, then sends read receipts (which also sync to the phone).
+   * Does not send a clear push: the watch that called this removes its own notifications.
+   * `readThroughTs` is the newest incoming message that was marked, so a notification
+   * for anything later is left alone.
+   */
+  markRead(convId: string): { marked: number; readThroughTs: number | null; done: Promise<void> } {
     this.conv(convId);
     const rows = this.store.markConversationRead(convId);
     const byAuthor = new Map<string, number[]>();
@@ -170,7 +231,8 @@ export class Outbox {
         }
       }
     })();
-    return { marked: rows.length, done };
+    const readThroughTs = rows.reduce((max, r) => (r.ts > max ? r.ts : max), 0);
+    return { marked: rows.length, readThroughTs: rows.length ? readThroughTs : null, done };
   }
 
   async createConversation(input: { recipient?: string | null; groupId?: string | null }): Promise<ConvRow> {

@@ -7,6 +7,8 @@ struct ThreadView: View {
     @State private var quoting: Message?
     @State private var actionTarget: Message?
     @State private var showActions = false
+    @State private var reactionTarget: Message?
+    @State private var showReactions = false
     @State private var showVoice = false
     @State private var loadingOlder = false
 
@@ -46,12 +48,12 @@ struct ThreadView: View {
                             .padding(.vertical, 8)
                     }
                     ForEach(thread) { message in
-                        MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
-                            .id(message.id)
-                            .contentShape(Rectangle())
-                            .onTapGesture { tapped(message) }
+                        messageRow(message)
                     }
-                    ComposeBar(conversationId: conversationId, quoting: $quoting, showVoice: $showVoice)
+                    if let error = store.lastError {
+                        ErrorBanner(text: error) { store.lastError = nil }
+                    }
+                    ComposeBar(conversationId: conversationId, quoting: $quoting)
                         .id("compose")
                         .padding(.top, 4)
                 }
@@ -83,6 +85,16 @@ struct ThreadView: View {
         .sheet(isPresented: $showVoice) {
             VoiceRecordView(conversationId: conversationId)
         }
+        .confirmationDialog("React", isPresented: $showReactions, titleVisibility: .visible, presenting: reactionTarget) { message in
+            ForEach(Self.reactionEmojis, id: \.self) { emoji in
+                Button(message.mineReaction == emoji ? "\(emoji) Remove" : emoji) {
+                    Task { await store.react(emoji, to: message) }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            EmptyView()
+        }
         .confirmationDialog("Message", isPresented: $showActions, presenting: actionTarget) { message in
             if message.isLocal && message.isFailed {
                 Button("Retry") { Task { await store.retry(message) } }
@@ -103,6 +115,32 @@ struct ThreadView: View {
             }
             VoicePlayer.shared.stop()
         }
+    }
+
+    /// Signal iOS quick reactions. A custom emoji picker is not offered.
+    private static let reactionEmojis = ["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"]
+
+    /// watchOS only presents a context menu attached to the top-level view, so a menu on
+    /// each bubble never opens and no reaction is sent. Long press uses the same
+    /// confirmation dialog as reply/retry. The tap recognizer is what lets the scroll view
+    /// keep the drag; a raw LongPressGesture would take it.
+    @ViewBuilder
+    private func messageRow(_ message: Message) -> some View {
+        MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
+            .id(message.id)
+            .contentShape(Rectangle())
+            .onTapGesture { tapped(message) }
+            .onLongPressGesture(minimumDuration: 0.5) { react(message) }
+    }
+
+    private func canReact(_ message: Message) -> Bool {
+        !message.deleted && !message.isLocal && !message.isSending
+    }
+
+    private func react(_ message: Message) {
+        guard canReact(message) else { return }
+        reactionTarget = message
+        showReactions = true
     }
 
     private func tapped(_ message: Message) {

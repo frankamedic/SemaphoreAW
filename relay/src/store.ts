@@ -82,7 +82,7 @@ export type AttachmentDTO = {
   durationMs: number | null;
 };
 
-export type ReactionDTO = { emoji: string; authorName: string };
+export type ReactionDTO = { emoji: string; authorName: string; mine: boolean };
 
 export type QuoteDTO = { ts: number; authorName: string; text: string };
 
@@ -485,16 +485,22 @@ export class Store {
     for (const ts of timestamps) this.setOutgoingStatus(this.messageId("self", ts), type);
   }
 
-  /** Mark incoming messages read (from a sync message sent by another of your devices). */
-  applyReadSync(authorKey: string, ts: number) {
+  /**
+   * Mark incoming messages read (a sync from another linked device).
+   * Signal read-syncs mean "everything up to this message in this conversation is read".
+   * Returns null when the message is unknown. `readThroughTs` is that message's timestamp.
+   */
+  applyReadSync(authorKey: string, ts: number): { convId: string; readThroughTs: number; unreadBefore: number; unreadAfter: number } | null {
     const m = this.getMessage(this.messageId(authorKey, ts));
-    if (!m || m.outgoing) return;
-    // Signal read-syncs mean "everything up to this message in this conversation is read".
+    if (!m || m.outgoing) return null;
+    const unreadBefore = this.getConv(m.conv_id)?.unread_count ?? 0;
     const rows = this.db
       .query("SELECT id FROM messages WHERE conv_id = ? AND outgoing = 0 AND status = 'received' AND ts <= ?")
       .all(m.conv_id, m.ts) as { id: string }[];
     for (const r of rows) this.markReadRow(r.id);
     this.recomputeUnread(m.conv_id);
+    const unreadAfter = this.getConv(m.conv_id)?.unread_count ?? 0;
+    return { convId: m.conv_id, readThroughTs: m.ts, unreadBefore, unreadAfter };
   }
 
   /** Marks one incoming row read and starts its disappearing timer (Signal starts it on read). */
@@ -549,6 +555,10 @@ export class Store {
     })();
     if (!m.outgoing && m.status === "received") this.recomputeUnread(m.conv_id);
     return files;
+  }
+
+  getReaction(msgId: string, author: string): { emoji: string; ts: number } | null {
+    return (this.db.query("SELECT emoji, ts FROM reactions WHERE msg_id = ? AND author = ?").get(msgId, author) as { emoji: string; ts: number } | null) ?? null;
   }
 
   setReaction(msgId: string, author: string, emoji: string, ts: number, remove: boolean) {
@@ -719,7 +729,7 @@ export class Store {
           isVoice: !!a.is_voice,
           durationMs: a.duration_ms,
         })),
-        reactions: reacts.map((r) => ({ emoji: r.emoji, authorName: name(r.author, null) })),
+        reactions: reacts.map((r) => ({ emoji: r.emoji, authorName: name(r.author, null), mine: r.author === "self" })),
         clientId: m.client_id,
         seq: m.seq,
       };

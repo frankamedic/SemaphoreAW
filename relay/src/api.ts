@@ -117,6 +117,14 @@ export function createApi(ctx: Context) {
     return c.json({ message: msg }, 201);
   });
 
+  app.post("/v1/conversations/:id/messages/:msgId/reaction", async (c) => {
+    if (!sendLimiter.allow()) throw new HttpError(429, "Slow down — too many sends this minute");
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.emoji !== "string") throw new HttpError(400, "Body must be {emoji, remove?}");
+    const msg = await outbox.sendReaction(c.req.param("id"), c.req.param("msgId"), body.emoji, body.remove === true);
+    return c.json({ message: msg });
+  });
+
   app.post("/v1/conversations/:id/voice", async (c) => {
     if (!sendLimiter.allow()) throw new HttpError(429, "Slow down — too many sends this minute");
     const len = Number(c.req.header("content-length") ?? 0);
@@ -128,8 +136,8 @@ export function createApi(ctx: Context) {
   });
 
   app.post("/v1/conversations/:id/read", (c) => {
-    const { marked } = outbox.markRead(c.req.param("id"));
-    return c.json({ ok: true, marked });
+    const { marked, readThroughTs } = outbox.markRead(c.req.param("id"));
+    return c.json({ ok: true, marked, readThroughTs });
   });
 
   app.post("/v1/conversations/:id/mute", async (c) => {

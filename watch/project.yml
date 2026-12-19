@@ -40,6 +40,10 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         WKApplication: true
         WKWatchOnly: true
+        # Silent pushes wake the app so it can remove delivered notifications.
+        # watchOS may still drop that wake; the app also clears on the next sync.
+        WKBackgroundModes:
+          - remote-notification
         NSMicrophoneUsageDescription: Semaphore records voice messages you send on Signal.
         # Filled from Config.xcconfig (generated from .env by scripts/watch.sh)
         SemaphoreHost: $(SEMAPHORE_HOST)

@@ -52,6 +52,21 @@ async function waitFor(fn: () => boolean | Promise<boolean>, ms = 3000, label = 
   throw new Error(`timed out waiting for ${label}`);
 }
 
+function expectClear(p: PushReq, convId: string, readThroughTs: number) {
+  expect(p.headers["apns-push-type"]).toBe("background");
+  expect(p.headers["apns-priority"]).toBe("5");
+  expect(p.headers["apns-topic"]).toBe("com.example.semaphore.watchkitapp");
+  expect(String(p.headers.authorization)).toStartWith("bearer ");
+  expect(p.headers["apns-collapse-id"]).toBe(crypto.createHash("sha1").update(`clear:${convId}`).digest("hex"));
+  expect(p.body.aps.alert).toBeUndefined();
+  expect(p.body.aps.sound).toBeUndefined();
+  expect(p.body.aps["content-available"]).toBe(1);
+  expect(p.body.aps["thread-id"]).toBe(convId);
+  expect(p.body.intent).toBe("clear-notifications");
+  expect(p.body.convId).toBe(convId);
+  expect(p.body.readThroughTs).toBe(readThroughTs);
+}
+
 function req(path: string, init: RequestInit & { json?: unknown } = {}, token: string | null = TOKEN) {
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -175,11 +190,13 @@ describe("ingest + sync", () => {
     const p = pushes.at(-1)!;
     expect(p.headers["apns-topic"]).toBe("com.example.semaphore.watchkitapp");
     expect(p.headers["apns-push-type"]).toBe("alert");
+    expect(p.headers["apns-priority"]).toBe("10");
     expect(String(p.headers.authorization)).toStartWith("bearer ");
     expect(p.headers["apns-collapse-id"]).toHaveLength(40);
     expect(p.body.aps.alert).toEqual({ title: "Alice Smith", body: "Climbing at 6?" });
     expect(p.body.aps["thread-id"]).toBe(`u_${ALICE.uuid}`);
     expect(p.body.convId).toBe(`u_${ALICE.uuid}`);
+    expect(p.body.msgTs).toBe(aliceTs);
   });
 
   test("full sync returns conversations + recent messages", async () => {
@@ -243,6 +260,8 @@ describe("ingest + sync", () => {
     await waitFor(() => ctx.store.getMessage(`self:${ts}`)!.status === "read");
     await Bun.sleep(80);
     expect(ctx.store.getMessage(`self:${ts}`)!.status).toBe("read");
+    // The other party reading our outgoing message is not a reason to clear watch notifications.
+    expect(pushes.length).toBe(before);
 
     // reaction to your message → stored + push
     mock.emit(reaction(ALICE, nextTs(), "❤️", { uuid: SELF.aci, number: SELF.number }, ts));
@@ -250,14 +269,70 @@ describe("ingest + sync", () => {
     await waitFor(() => pushes.some((p) => String(p.body.aps.alert.body).startsWith("reacted ❤️")));
     const { body } = await j(`/v1/conversations/u_${ALICE.uuid}/messages`);
     const mine = body.messages.find((x: any) => x.id === `self:${ts}`);
-    expect(mine.reactions).toEqual([{ emoji: "❤️", authorName: "Alice Smith" }]);
+    expect(mine.reactions).toEqual([{ emoji: "❤️", authorName: "Alice Smith", mine: false }]);
   });
 
-  test("read sync from the phone clears unread", async () => {
+  test("read sync from the phone clears unread and sends a silent clear to every device", async () => {
     expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(1);
-    mock.emit(readSync(nextTs(), ALICE, aliceTs));
-    await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 0);
-    expect(ctx.store.getMessage(`${ALICE.uuid}:${aliceTs}`)!.status).toBe("read");
+    const before = pushes.length;
+    const second = "cd".repeat(32);
+    ctx.store.upsertDevice(second, "production");
+    try {
+      mock.emit(readSync(nextTs(), ALICE, aliceTs));
+      await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 0);
+      expect(ctx.store.getMessage(`${ALICE.uuid}:${aliceTs}`)!.status).toBe("read");
+      await waitFor(() => pushes.length >= before + 2, 3000, "clear pushes");
+      const clears = pushes.slice(before);
+      expect(clears).toHaveLength(2);
+      const tokens = clears.map((p) => String(p.headers[":path"]).split("/").pop()).sort();
+      expect(tokens).toEqual(["ab".repeat(32), second].sort());
+      for (const p of clears) expectClear(p, `u_${ALICE.uuid}`, aliceTs);
+    } finally {
+      ctx.store.removeDevice(second);
+    }
+  });
+
+  test("a partial read sync clears only through that message and does not send a new alert", async () => {
+    const older = nextTs();
+    const newer = nextTs();
+    mock.emit(text(ALICE, older, "first"));
+    mock.emit(text(ALICE, newer, "second"));
+    await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 2);
+    await waitFor(() => pushes.some((p) => p.body.msgTs === newer && p.headers["apns-push-type"] === "alert"));
+    const newerAlert = pushes.find((p) => p.body.msgTs === newer && p.headers["apns-push-type"] === "alert")!;
+    expect(newerAlert.body.aps.alert.body).toBe("second");
+    expect(newerAlert.body.aps["thread-id"]).toBe(`u_${ALICE.uuid}`);
+    const before = pushes.length;
+    mock.emit(readSync(nextTs(), ALICE, older));
+    await waitFor(() => pushes.slice(before).some((p) => p.body.intent === "clear-notifications"), 3000, "partial clear");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${older}`)!.status).toBe("read");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${newer}`)!.status).toBe("received");
+    expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(1);
+    const added = pushes.slice(before);
+    expect(added.filter((p) => p.body.intent === "clear-notifications")).toHaveLength(1);
+    expectClear(added.find((p) => p.body.intent === "clear-notifications")!, `u_${ALICE.uuid}`, older);
+    expect(added.some((p) => p.headers["apns-push-type"] === "alert")).toBe(false);
+  });
+
+  test("one read sync covering two messages sends a single clear through the later timestamp", async () => {
+    const t1 = nextTs();
+    const t2 = nextTs();
+    mock.emit(text(ALICE, t1, "older note"));
+    mock.emit(text(ALICE, t2, "newer note"));
+    await waitFor(() => ctx.store.getMessage(`${ALICE.uuid}:${t2}`)?.status === "received");
+    await waitFor(() => pushes.some((p) => p.body.msgTs === t2 && p.headers["apns-push-type"] === "alert"));
+    const before = pushes.length;
+    const env = readSync(nextTs(), ALICE, t1);
+    env.syncMessage.readMessages.push({ sender: ALICE.number, senderNumber: ALICE.number, senderUuid: ALICE.uuid, timestamp: t2 });
+    mock.emit(env);
+    await waitFor(() => pushes.slice(before).some((p) => p.body.intent === "clear-notifications"), 3000, "coalesced clear");
+    const added = pushes.slice(before);
+    const clears = added.filter((p) => p.body.intent === "clear-notifications");
+    expect(clears).toHaveLength(1);
+    expectClear(clears[0]!, `u_${ALICE.uuid}`, t2);
+    expect(added.some((p) => p.headers["apns-push-type"] === "alert")).toBe(false);
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${t1}`)!.status).toBe("read");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${t2}`)!.status).toBe("read");
   });
 
   test("edits and remote deletes show up in sync", async () => {
@@ -303,6 +378,43 @@ describe("ingest + sync", () => {
     const before = pushes.length;
     const ts = nextTs();
     mock.emit(text(BOB, ts, "quiet please"));
+    await waitFor(() => !!ctx.store.getMessage(`${BOB.uuid}:${ts}`));
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+    mock.emit(readSync(nextTs(), BOB, ts));
+    await waitFor(() => ctx.store.getMessage(`${BOB.uuid}:${ts}`)!.status === "read");
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+    await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: false } });
+  });
+
+  test("a muted group pushes only when the message @-mentions you", async () => {
+    const convId = ctx.store.ensureGroupConv(GROUP.id, GROUP.name).id;
+    await j(`/v1/conversations/${convId}/mute`, { method: "POST", json: { muted: true } });
+    const before = pushes.length;
+
+    const quietTs = nextTs();
+    mock.emit(groupText(ALICE, quietTs, "nobody in particular"));
+    await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${quietTs}`));
+    const otherTs = nextTs();
+    mock.emit(groupText(ALICE, otherTs, "\uFFFC you in?", { mentions: [{ name: BOB.number, number: BOB.number, uuid: BOB.uuid, start: 0, length: 1 }] }));
+    await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${otherTs}`));
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+
+    const mentionTs = nextTs();
+    mock.emit(groupText(ALICE, mentionTs, "\uFFFC you in?", { mentions: [{ name: SELF.number, number: SELF.number, uuid: SELF.aci, start: 0, length: 1 }] }));
+    await waitFor(() => pushes.length === before + 1);
+    expect(pushes[pushes.length - 1].body.aps.alert.title).toBe(GROUP.name);
+
+    await j(`/v1/conversations/${convId}/mute`, { method: "POST", json: { muted: false } });
+  });
+
+  test("a muted 1:1 chat stays silent even with a mention", async () => {
+    await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: true } });
+    const before = pushes.length;
+    const ts = nextTs();
+    mock.emit(text(BOB, ts, "\uFFFC hey", { mentions: [{ name: SELF.number, number: SELF.number, uuid: SELF.aci, start: 0, length: 1 }] }));
     await waitFor(() => !!ctx.store.getMessage(`${BOB.uuid}:${ts}`));
     await Bun.sleep(150);
     expect(pushes.length).toBe(before);
@@ -375,14 +487,157 @@ describe("sending", () => {
     mock.emit(text(ALICE, t1, "one"));
     mock.emit(text(ALICE, t2, "two"));
     await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${t2}`));
+    await waitFor(() => pushes.some((p) => p.body.msgTs === t2 && p.headers["apns-push-type"] === "alert"));
     const before = mock.callsOf("sendReceipt").length;
+    const pushesBefore = pushes.length;
     const r = await j(`/v1/conversations/u_${ALICE.uuid}/read`, { method: "POST" });
     expect(r.body.marked).toBeGreaterThanOrEqual(2);
+    expect(r.body.readThroughTs).toBe(t2);
     await waitFor(() => mock.callsOf("sendReceipt").length > before);
     const call = mock.callsOf("sendReceipt").at(-1)!;
     expect(call.params).toMatchObject({ recipient: ALICE.uuid, type: "read" });
     expect(call.params.targetTimestamp).toEqual(expect.arrayContaining([t1, t2]));
     expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(0);
+    await Bun.sleep(120);
+    // The watch clears its own notifications for this path. The relay must not also push.
+    expect(pushes.length).toBe(pushesBefore);
+  });
+});
+
+describe("reactions", () => {
+  const groupConvId = () => "g_" + GROUP.id.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  test("adding a reaction sends sendReaction, stores it, and syncs it", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "hold?"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const beforeSeq = ctx.store.getMessage(msgId)!.seq;
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "❤️" } });
+    expect(r.status).toBe(200);
+    const call = mock.callsOf("sendReaction").at(-1)!;
+    // Exact signal-cli 0.14 JSON-RPC body: recipient (not an array), ACI targetAuthor, Signal timestamp in ms.
+    expect(call.params).toEqual({
+      account: SELF.number,
+      recipient: ALICE.uuid,
+      emoji: "❤️",
+      targetAuthor: ALICE.uuid,
+      targetTimestamp: ts,
+    });
+    expect(ctx.store.getReaction(msgId, "self")).toMatchObject({ emoji: "❤️" });
+    expect(r.body.message.reactions).toEqual([{ emoji: "❤️", authorName: "You", mine: true }]);
+    const sync = await j(`/v1/sync?cursor=${beforeSeq}`);
+    expect(sync.body.messages.find((m: any) => m.id === msgId).reactions).toEqual([{ emoji: "❤️", authorName: "You", mine: true }]);
+
+    // Sending the same emoji again does not remove it. A different emoji replaces ours.
+    const again = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "❤️" } });
+    expect(again.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params.remove).toBeUndefined();
+    expect(ctx.store.getReaction(msgId, "self")!.emoji).toBe("❤️");
+    const replaced = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "👍" } });
+    expect(replaced.status).toBe(200);
+    expect(ctx.db.query("SELECT author, emoji FROM reactions WHERE msg_id = ? AND author = 'self'").all(msgId)).toEqual([{ author: "self", emoji: "👍" }]);
+  });
+
+  test("remove sends the remove flag and deletes the stored reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "remove me"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😂" } });
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😂", remove: true } });
+    expect(r.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toMatchObject({
+      recipient: ALICE.uuid,
+      emoji: "😂",
+      targetAuthor: ALICE.uuid,
+      targetTimestamp: ts,
+      remove: true,
+    });
+    expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+    expect(r.body.message.reactions).toEqual([]);
+  });
+
+  test("group reactions use groupId and the message author", async () => {
+    const ts = nextTs();
+    mock.emit(groupText(BOB, ts, "beta?"));
+    const msgId = `${BOB.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const convId = groupConvId();
+    const r = await j(`/v1/conversations/${convId}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😮" } });
+    expect(r.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toEqual({
+      account: SELF.number,
+      groupId: GROUP.id,
+      emoji: "😮",
+      targetAuthor: BOB.uuid,
+      targetTimestamp: ts,
+    });
+    expect(ctx.store.getReaction(msgId, "self")!.emoji).toBe("😮");
+    expect(r.body.message.reactions).toEqual([{ emoji: "😮", authorName: "You", mine: true }]);
+  });
+
+  test("reacting to your own message uses the account ACI as targetAuthor", async () => {
+    const sent = await j(`/v1/conversations/u_${ALICE.uuid}/messages`, { method: "POST", json: { text: "own target" } });
+    expect(sent.status).toBe(201);
+    const msgId = sent.body.message.id as string;
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "🙏" } });
+    expect(r.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toEqual({
+      account: SELF.number,
+      recipient: ALICE.uuid,
+      emoji: "🙏",
+      targetAuthor: SELF.aci,
+      targetTimestamp: sent.body.message.ts,
+    });
+    expect(r.body.message.reactions).toEqual([{ emoji: "🙏", authorName: "You", mine: true }]);
+  });
+
+  test("a reaction addressed only by phone number still attaches to the ACI-keyed message", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "number alias"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const env = reaction(ALICE, nextTs(), "👍", { uuid: ALICE.uuid, number: ALICE.number }, ts);
+    env.dataMessage.reaction.targetAuthorUuid = null as unknown as string;
+    env.dataMessage.reaction.targetAuthor = ALICE.number;
+    mock.emit(env);
+    await waitFor(() => !!ctx.store.getReaction(msgId, ALICE.uuid));
+    const { body } = await j(`/v1/conversations/u_${ALICE.uuid}/messages`);
+    const row = body.messages.find((m: any) => m.id === msgId);
+    expect(row.reactions).toEqual([{ emoji: "👍", authorName: "Alice Smith", mine: false }]);
+  });
+
+  test("a failed RPC stores no reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "nope"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    mock.failSend = { code: -1, message: "Failed to send reaction" };
+    try {
+      const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😢" } });
+      expect(r.status).toBe(502);
+      expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+      expect((ctx.db.query("SELECT COUNT(*) AS n FROM reactions WHERE msg_id = ?").get(msgId) as any).n).toBe(0);
+    } finally {
+      mock.failSend = null;
+    }
+  });
+
+  test("an in-band signal-cli failure result stores no reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "in band"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    mock.reactionResults = [{ type: "NETWORK_FAILURE" }];
+    try {
+      const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "👎" } });
+      expect(r.status).toBe(502);
+      expect(r.body.error).toContain("Network failure");
+      expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+    } finally {
+      mock.reactionResults = null;
+    }
   });
 });
 

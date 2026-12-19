@@ -2,7 +2,7 @@ import type { Notifier } from "./apns.ts";
 import { log } from "./log.ts";
 import type { Media } from "./media.ts";
 import type { ReceiveEvent } from "./signal.ts";
-import { type AttachmentInput, type ConvRow, normalizeUuid, previewForAttachments, type Store } from "./store.ts";
+import { type AttachmentInput, type ConvRow, isUuid, normalizeUuid, previewForAttachments, type Store } from "./store.ts";
 
 type Hooks = {
   /** A sender or group we have no contact/group info for: refresh contacts soon. */
@@ -86,7 +86,8 @@ export class Ingestor {
     if (!inserted) return; // replayed event
 
     this.prefetch(id);
-    if (conv.muted) return;
+    // Same rule as Signal: a muted chat stays silent, except a muted group still alerts when someone @-mentions you.
+    if (conv.muted && !(conv.type === "group" && this.mentionsSelf(dm))) return;
     const senderName = this.store.authorDisplayName(author, name);
     const preview = body || previewForAttachments(atts);
     void this.notifier
@@ -96,6 +97,7 @@ export class Ingestor {
           body: this.opts.pushPreview ? (conv.type === "group" ? `${senderName}: ${preview}` : preview) : "New message",
           threadId: conv.id,
           category: "MESSAGE",
+          msgTs: dm.timestamp,
           data: { convId: conv.id, msgId: id },
         },
         { collapseId: id },
@@ -104,8 +106,11 @@ export class Ingestor {
   }
 
   private onReaction(r: any, author: string, ts: number, gi: any, uuid: string | null, number: string | null, name: string | null, fromSelf: boolean) {
-    const targetAuthor = this.store.authorKey(r.targetAuthorUuid, r.targetAuthorNumber ?? r.targetAuthor);
-    const targetId = this.store.messageId(targetAuthor, r.targetSentTimestamp);
+    const targetId = this.reactionTargetId(r);
+    if (!targetId) {
+      log.warn("reaction target message not found", { targetSentTimestamp: r.targetSentTimestamp ?? null });
+      return;
+    }
     const ok = this.store.setReaction(targetId, author, r.emoji ?? "", ts, !!r.isRemove);
     if (!ok || r.isRemove || fromSelf) return;
     const target = this.store.getMessage(targetId);
@@ -121,6 +126,8 @@ export class Ingestor {
           body: this.opts.pushPreview ? `${conv.type === "group" ? senderName + " " : ""}reacted ${r.emoji} to ${snippet}` : "New reaction",
           threadId: conv.id,
           category: "MESSAGE",
+          // The reaction's own timestamp, not the target message, so an older read-clear cannot eat it.
+          msgTs: ts,
           data: { convId: conv.id, msgId: targetId },
         },
         { collapseId: `${targetId}:r:${author}` },
@@ -143,10 +150,17 @@ export class Ingestor {
   private onSync(sm: any) {
     if (sm.sentMessage) this.onSent(sm.sentMessage);
     if (Array.isArray(sm.readMessages)) {
+      // One silent clear per conversation. Several read receipts in a single sync
+      // share the newest timestamp so we do not wake the watch once per message.
+      const readThrough = new Map<string, number>();
       for (const r of sm.readMessages) {
         const author = this.store.authorKey(r.senderUuid, r.senderNumber ?? r.sender);
-        this.store.applyReadSync(author, r.timestamp);
+        const applied = this.store.applyReadSync(author, r.timestamp);
+        if (!applied || applied.unreadAfter >= applied.unreadBefore) continue;
+        const prev = readThrough.get(applied.convId);
+        if (prev == null || applied.readThroughTs > prev) readThrough.set(applied.convId, applied.readThroughTs);
       }
+      for (const [convId, readThroughTs] of readThrough) this.pushClear(convId, readThroughTs);
     }
     if (sm.type === "CONTACTS_SYNC" || sm.type === "GROUPS_SYNC" || sm.blockedNumbers || sm.blockedGroupIds) this.hooks.onDirectorySync?.();
   }
@@ -193,11 +207,52 @@ export class Ingestor {
   }
 
   private onReceipt(r: any) {
+    // Receipts update outgoing status (the other party read us). They do not clear
+    // notifications for incoming messages; that comes from read syncs above.
     const type = r.isRead ? "read" : r.isViewed ? "viewed" : "delivered";
     if (Array.isArray(r.timestamps)) this.store.applyReceipt(r.timestamps, type);
   }
 
+  /** Silent push so the watch can drop this conversation's delivered notifications. */
+  private pushClear(convId: string, readThroughTs: number) {
+    const conv = this.store.getConv(convId);
+    // A muted 1:1 chat never got an alert, so there is nothing to clear.
+    // A muted group may have alerted for an @-mention, so it still gets the clear.
+    if (!conv || (conv.muted && conv.type !== "group")) return;
+    void this.notifier.clearNotifications({ convId, readThroughTs }).catch((e) => log.warn("clear push failed", { err: String(e) }));
+  }
+
   // ---------- helpers ----------
+
+  /**
+   * The message we stored may be keyed by ACI or by phone number. signal-cli's reaction
+   * envelope can carry either, so try both plus the contact book before giving up.
+   */
+  private reactionTargetId(r: any): string | null {
+    const ts = r.targetSentTimestamp;
+    if (typeof ts !== "number") return null;
+    const raw = typeof r.targetAuthor === "string" ? r.targetAuthor : null;
+    const uuid = normalizeUuid(r.targetAuthorUuid) ?? (raw && isUuid(raw) ? normalizeUuid(raw) : null);
+    const number = r.targetAuthorNumber ?? (raw && raw.startsWith("+") ? raw : null);
+    const keys = new Set<string>();
+    const add = (u: string | null, n: string | null) => keys.add(this.store.authorKey(u, n));
+    add(uuid, number);
+    if (uuid) {
+      add(uuid, null);
+      const booked = this.store.contactNumberForUuid(uuid);
+      if (booked) add(null, booked);
+    }
+    if (number) {
+      add(null, number);
+      const booked = this.store.contactUuidForNumber(number);
+      if (booked) add(booked, null);
+    }
+    for (const key of keys) {
+      const id = this.store.messageId(key, ts);
+      if (this.store.getMessage(id)) return id;
+    }
+    return null;
+  }
 
   private groupConvId(groupId: string) {
     return "g_" + groupId.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -232,6 +287,10 @@ export class Ingestor {
       text = previewForAttachments(q.attachments.map((a: any) => ({ mime: a.contentType ?? null, isVoice: false })));
     }
     return { ts: q.id, author, text: this.applyMentions(text, q.mentions) };
+  }
+
+  private mentionsSelf(dm: any): boolean {
+    return Array.isArray(dm?.mentions) && dm.mentions.some((m: any) => this.store.isSelf(m?.uuid, m?.number));
   }
 
   private applyMentions(text: string, mentions: any[] | undefined): string {

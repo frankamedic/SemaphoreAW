@@ -113,6 +113,32 @@ export class SignalCli {
     return this.rpc<{ timestamp: number; results: SendResult[] }>("send", params as Record<string, unknown>, 120000);
   }
 
+  /**
+   * signal-cli 0.14 `sendReaction`. Param names are the CLI flags in camelCase
+   * (`--target-author` → `targetAuthor`), same rule as `send` / `sendReceipt`.
+   * `remove` is explicit: sending the same emoji again does not remove it.
+   */
+  sendReaction(params: {
+    recipient?: string;
+    groupId?: string;
+    noteToSelf?: boolean;
+    emoji: string;
+    targetAuthor: string;
+    targetTimestamp: number;
+    remove?: boolean;
+  }) {
+    const body: Record<string, unknown> = {
+      emoji: params.emoji,
+      targetAuthor: params.targetAuthor,
+      targetTimestamp: params.targetTimestamp,
+    };
+    if (params.recipient) body.recipient = params.recipient;
+    if (params.groupId) body.groupId = params.groupId;
+    if (params.noteToSelf) body.noteToSelf = true;
+    if (params.remove) body.remove = true;
+    return this.rpc<{ timestamp: number; results: SendResult[] }>("sendReaction", body, 120000);
+  }
+
   sendReadReceipt(recipient: string, timestamps: number[]) {
     return this.rpc("sendReceipt", { recipient, targetTimestamp: timestamps, type: "read" });
   }

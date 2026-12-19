@@ -10,7 +10,15 @@ export type PushPayload = {
   threadId?: string;
   category?: string;
   sound?: boolean;
+  /** Signal timestamp of the event this alert is about. The watch uses it to avoid clearing a newer notification. */
+  msgTs?: number;
   data?: Record<string, string>;
+};
+
+export type ClearNotifications = {
+  convId: string;
+  /** Messages at or before this Signal timestamp were read. Newer alerts must stay. */
+  readThroughTs: number;
 };
 
 export type PushResult = { ok: boolean; status: number; reason?: string };
@@ -18,6 +26,12 @@ export type PushResult = { ok: boolean; status: number; reason?: string };
 export interface Notifier {
   readonly enabled: boolean;
   notify(p: PushPayload, opts?: { collapseId?: string }): Promise<void>;
+  /**
+   * Ask the watch to remove delivered notifications for one conversation.
+   * Background pushes are best-effort on watchOS (throttled, skipped in Low Power
+   * Mode, off-wrist, or after a force-quit). The watch also reconciles on sync.
+   */
+  clearNotifications(p: ClearNotifications): Promise<void>;
 }
 
 const HOSTS = {
@@ -101,10 +115,34 @@ export class Apns implements Notifier {
     if (p.sound !== false) aps.sound = "default";
     if (p.threadId) aps["thread-id"] = p.threadId;
     if (p.category) aps.category = p.category;
-    return { aps, ...(p.data ?? {}) };
+    const body: Record<string, unknown> = { aps, ...(p.data ?? {}) };
+    if (p.msgTs != null) body.msgTs = p.msgTs;
+    return body;
   }
 
-  sendTo(device: Device, payload: Record<string, unknown>, opts: { collapseId?: string } = {}): Promise<PushResult> {
+  /**
+   * Silent push. `apns-push-type: background` requires priority 5 (10 is rejected).
+   * No alert, sound, or badge, so Notification Center does not gain a new banner.
+   * `readThroughTs` is the race guard: a clear that arrives late must not remove
+   * a message that landed after this read.
+   */
+  buildClearPayload(p: ClearNotifications): Record<string, unknown> {
+    return {
+      aps: {
+        "content-available": 1,
+        "thread-id": p.convId,
+      },
+      convId: p.convId,
+      intent: "clear-notifications",
+      readThroughTs: p.readThroughTs,
+    };
+  }
+
+  sendTo(
+    device: Device,
+    payload: Record<string, unknown>,
+    opts: { collapseId?: string; pushType?: "alert" | "background"; priority?: "5" | "10" } = {},
+  ): Promise<PushResult> {
     return new Promise((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
@@ -122,8 +160,9 @@ export class Apns implements Notifier {
           ":path": `/3/device/${device.token}`,
           authorization: `bearer ${this.token()}`,
           "apns-topic": this.cfg!.topic,
-          "apns-push-type": "alert",
-          "apns-priority": "10",
+          "apns-push-type": opts.pushType ?? "alert",
+          // Background pushes must be priority 5. Alert pushes stay at 10.
+          "apns-priority": opts.priority ?? (opts.pushType === "background" ? "5" : "10"),
           "apns-expiration": String(Math.floor(Date.now() / 1000) + 24 * 3600),
           "content-type": "application/json",
         };
@@ -163,8 +202,26 @@ export class Apns implements Notifier {
   }
 
   async notify(p: PushPayload, opts: { collapseId?: string } = {}): Promise<void> {
+    await this.fanout(this.buildPayload(p), { collapseId: opts.collapseId, pushType: "alert", priority: "10" });
+  }
+
+  async clearNotifications(p: ClearNotifications): Promise<void> {
+    if (!p.convId || !Number.isFinite(p.readThroughTs)) return;
+    // One collapse id per conversation so a burst of read syncs wakes the watch once.
+    // The watch drops a clear only for notifications at or before readThroughTs, so a
+    // stale clear cannot remove an alert for a message that arrived later.
+    await this.fanout(this.buildClearPayload(p), {
+      collapseId: `clear:${p.convId}`,
+      pushType: "background",
+      priority: "5",
+    });
+  }
+
+  private async fanout(
+    payload: Record<string, unknown>,
+    opts: { collapseId?: string; pushType?: "alert" | "background"; priority?: "5" | "10" },
+  ): Promise<void> {
     if (!this.enabled) return;
-    const payload = this.buildPayload(p);
     for (const d of this.devices()) {
       const r = await this.sendTo(d, payload, opts);
       if (r.ok) continue;

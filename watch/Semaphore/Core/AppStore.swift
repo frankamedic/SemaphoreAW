@@ -109,8 +109,10 @@ final class AppStore {
             var more = true
             while more, rounds < 10 {
                 rounds += 1
+                let beforeUnread = unreadSnapshot()
                 let response = try await client.sync(cursor: cursor)
                 apply(response)
+                await reconcileReadNotifications(before: beforeUnread)
                 more = response.more
             }
             lastError = nil
@@ -240,32 +242,38 @@ final class AppStore {
 
     // MARK: - Sending
 
-    func sendText(_ text: String, in convId: String, quote: Message? = nil) async {
+    /// `false` when the relay did not accept the message. The compose field uses that to decide whether to clear.
+    @discardableResult
+    func sendText(_ text: String, in convId: String, quote: Message? = nil) async -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         let clientId = UUID().uuidString.lowercased()
         let q = quote.map { Quote(ts: $0.ts, authorName: $0.outgoing ? "You" : ($0.authorName ?? ""), text: $0.body) }
         let local = Message.local(convId: convId, body: trimmed, clientId: clientId, quote: q)
         if let quote { pendingQuoteIds[clientId] = quote.id }
         upsertMessage(local)
         bumpPreview(convId, preview: "You: " + trimmed, ts: local.ts)
-        await deliverText(local)
+        return await deliverText(local)
     }
 
-    private func deliverText(_ local: Message) async {
-        guard let client, let clientId = local.clientId else { return }
+    @discardableResult
+    private func deliverText(_ local: Message) async -> Bool {
+        guard let client, let clientId = local.clientId else { return false }
         setStatus("sending", messageId: local.id, convId: local.convId)
+        var accepted = false
         do {
             let sent = try await client.sendText(convId: local.convId, text: local.body, quoteId: pendingQuoteIds[clientId], clientId: clientId)
             pendingQuoteIds[clientId] = nil
             upsertMessage(sent)
             WKInterfaceDevice.current().play(.success)
+            accepted = true
         } catch {
             setStatus("failed", messageId: local.id, convId: local.convId)
             lastError = error.localizedDescription
             WKInterfaceDevice.current().play(.failure)
         }
         scheduleSave()
+        return accepted
     }
 
     func sendVoice(fileURL: URL, durationMs: Int, in convId: String) async {
@@ -308,6 +316,35 @@ final class AppStore {
         scheduleSave()
     }
 
+    /// Optimistic reaction. Tapping the emoji we already used sends `remove`; any other emoji replaces it.
+    /// A relay error puts the previous reactions back — nothing is left stored as failed.
+    func react(_ emoji: String, to message: Message) async {
+        guard let client, !message.isLocal, !message.deleted, !message.isSending else { return }
+        let previous = message.reactions
+        let removing = previous.contains { $0.mine && $0.emoji == emoji }
+        var optimistic = previous.filter { !$0.mine }
+        if !removing {
+            optimistic.append(Reaction(emoji: emoji, authorName: "You", mine: true))
+        }
+        replaceReactions(optimistic, messageId: message.id, convId: message.convId)
+        do {
+            let updated = try await client.react(convId: message.convId, messageId: message.id, emoji: emoji, remove: removing)
+            upsertMessage(updated)
+            WKInterfaceDevice.current().play(.success)
+        } catch {
+            replaceReactions(previous, messageId: message.id, convId: message.convId)
+            lastError = error.localizedDescription
+            WKInterfaceDevice.current().play(.failure)
+        }
+        scheduleSave()
+    }
+
+    private func replaceReactions(_ reactions: [Reaction], messageId: String, convId: String) {
+        guard var list = messages[convId], let i = list.firstIndex(where: { $0.id == messageId }) else { return }
+        list[i].reactions = reactions
+        messages[convId] = list
+    }
+
     func retry(_ message: Message) async {
         guard message.isLocal, message.isFailed else { return }
         if message.isVoice {
@@ -328,15 +365,81 @@ final class AppStore {
 
     func markRead(_ convId: String, force: Bool = false) async {
         guard let client else { return }
+        var needsPost = true
         if let i = conversations.firstIndex(where: { $0.id == convId }) {
-            guard conversations[i].unreadCount > 0 || force else { return }
-            conversations[i].unreadCount = 0
+            if conversations[i].unreadCount > 0 || force {
+                conversations[i].unreadCount = 0
+            } else {
+                needsPost = false
+            }
         }
-        do {
-            try await client.markRead(convId: convId)
-        } catch {
-            // The next sync reconciles the unread count.
+        // Prefer the relay's boundary. A local optimistic send uses the watch clock and
+        // must not extend the window far enough to remove a message that is still unread.
+        let through: Int64
+        if needsPost {
+            do {
+                let result = try await client.markRead(convId: convId)
+                through = result.readThroughTs ?? localReadThroughTs(convId)
+            } catch {
+                through = localReadThroughTs(convId)
+            }
+        } else {
+            through = localReadThroughTs(convId)
         }
+        guard through > 0 else { return }
+        await NotificationClearing.clear(convId: convId, readThroughTs: through)
+    }
+
+    /// Silent clear from the relay, then a sync so the thread list matches.
+    /// If watchOS never delivers the push, `reconcileReadNotifications` does the same work on the next wake.
+    func handleRemoteNotification(_ userInfo: [AnyHashable: Any]) async {
+        bootstrap()
+        if (userInfo["intent"] as? String) == "clear-notifications",
+           let convId = userInfo["convId"] as? String,
+           let through = NotificationClearing.timestamp(userInfo["readThroughTs"]),
+           through > 0 {
+            await NotificationClearing.clear(convId: convId, readThroughTs: through)
+        }
+        await sync()
+    }
+
+    private func unreadSnapshot() -> [String: Int] {
+        var snapshot: [String: Int] = [:]
+        snapshot.reserveCapacity(conversations.count)
+        for conversation in conversations { snapshot[conversation.id] = conversation.unreadCount }
+        return snapshot
+    }
+
+    /// Unread dropped. Remove this conversation's notifications up to the messages we know are read.
+    /// A notification newer than that boundary, or for any other conversation, stays.
+    private func reconcileReadNotifications(before: [String: Int]) async {
+        for conv in conversations {
+            let previous = before[conv.id] ?? 0
+            guard previous > conv.unreadCount else { continue }
+            guard let through = clearBoundary(convId: conv.id, fullyRead: conv.unreadCount == 0) else { continue }
+            await NotificationClearing.clear(convId: conv.id, readThroughTs: through)
+        }
+    }
+
+    /// Fully read: newest message we have. Partially read: just before the oldest message that is still unread.
+    /// If unread remains but those messages are not in the cache, return nil rather than guess.
+    private func clearBoundary(convId: String, fullyRead: Bool) -> Int64? {
+        if !fullyRead {
+            let unreadTs = (messages[convId] ?? []).compactMap { message -> Int64? in
+                guard !message.outgoing, !message.isLocal, message.status == "received", !message.deleted else { return nil }
+                return message.ts
+            }
+            guard let oldestUnread = unreadTs.min(), oldestUnread > 0 else { return nil }
+            return oldestUnread - 1
+        }
+        let through = localReadThroughTs(convId)
+        return through > 0 ? through : nil
+    }
+
+    private func localReadThroughTs(_ convId: String) -> Int64 {
+        let synced = (messages[convId] ?? []).filter { !$0.isLocal }.map(\.ts).max() ?? 0
+        let convTs = conversations.first(where: { $0.id == convId })?.lastTs ?? 0
+        return max(synced, convTs)
     }
 
     func setMuted(_ convId: String, muted: Bool) async {

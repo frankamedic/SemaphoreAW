@@ -33,6 +33,8 @@ struct Attachment: Codable, Identifiable, Hashable {
 struct Reaction: Codable, Hashable {
     var emoji: String
     var authorName: String
+    /// True when this reaction is ours (`author == "self"` on the relay).
+    var mine: Bool
 }
 
 struct Quote: Codable, Hashable {
@@ -63,6 +65,7 @@ struct Message: Codable, Identifiable, Hashable {
     var isFailed: Bool { status == "failed" }
     var isSending: Bool { status == "sending" }
     var isVoice: Bool { attachments.first?.isVoice == true }
+    var mineReaction: String? { reactions.first(where: \.mine)?.emoji }
 
     /// Optimistic copy shown while the relay sends it; replaced when the server copy (same clientId) arrives.
     static func local(convId: String, body: String, clientId: String, quote: Quote?, attachments: [Attachment] = []) -> Message {
@@ -152,4 +155,11 @@ struct APIErrorBody: Codable {
 
 struct OKResponse: Codable {
     var ok: Bool
+}
+
+struct ReadResult: Codable {
+    var ok: Bool
+    var marked: Int
+    /// Newest incoming message the relay marked read. Newer notifications stay.
+    var readThroughTs: Int64?
 }
