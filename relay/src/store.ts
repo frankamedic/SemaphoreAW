@@ -82,7 +82,7 @@ export type AttachmentDTO = {
   durationMs: number | null;
 };
 
-export type ReactionDTO = { emoji: string; authorName: string };
+export type ReactionDTO = { emoji: string; authorName: string; mine: boolean };
 
 export type QuoteDTO = { ts: number; authorName: string; text: string };
 
@@ -557,6 +557,10 @@ export class Store {
     return files;
   }
 
+  getReaction(msgId: string, author: string): { emoji: string; ts: number } | null {
+    return (this.db.query("SELECT emoji, ts FROM reactions WHERE msg_id = ? AND author = ?").get(msgId, author) as { emoji: string; ts: number } | null) ?? null;
+  }
+
   setReaction(msgId: string, author: string, emoji: string, ts: number, remove: boolean) {
     if (!this.getMessage(msgId)) return false;
     if (remove) this.db.query("DELETE FROM reactions WHERE msg_id = ? AND author = ?").run(msgId, author);
@@ -725,7 +729,7 @@ export class Store {
           isVoice: !!a.is_voice,
           durationMs: a.duration_ms,
         })),
-        reactions: reacts.map((r) => ({ emoji: r.emoji, authorName: name(r.author, null) })),
+        reactions: reacts.map((r) => ({ emoji: r.emoji, authorName: name(r.author, null), mine: r.author === "self" })),
         clientId: m.client_id,
         seq: m.seq,
       };

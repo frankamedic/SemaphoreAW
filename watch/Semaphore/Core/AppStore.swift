@@ -310,6 +310,35 @@ final class AppStore {
         scheduleSave()
     }
 
+    /// Optimistic reaction. Tapping the emoji we already used sends `remove`; any other emoji replaces it.
+    /// A relay error puts the previous reactions back — nothing is left stored as failed.
+    func react(_ emoji: String, to message: Message) async {
+        guard let client, !message.isLocal, !message.deleted, !message.isSending else { return }
+        let previous = message.reactions
+        let removing = previous.contains { $0.mine && $0.emoji == emoji }
+        var optimistic = previous.filter { !$0.mine }
+        if !removing {
+            optimistic.append(Reaction(emoji: emoji, authorName: "You", mine: true))
+        }
+        replaceReactions(optimistic, messageId: message.id, convId: message.convId)
+        do {
+            let updated = try await client.react(convId: message.convId, messageId: message.id, emoji: emoji, remove: removing)
+            upsertMessage(updated)
+            WKInterfaceDevice.current().play(.success)
+        } catch {
+            replaceReactions(previous, messageId: message.id, convId: message.convId)
+            lastError = error.localizedDescription
+            WKInterfaceDevice.current().play(.failure)
+        }
+        scheduleSave()
+    }
+
+    private func replaceReactions(_ reactions: [Reaction], messageId: String, convId: String) {
+        guard var list = messages[convId], let i = list.firstIndex(where: { $0.id == messageId }) else { return }
+        list[i].reactions = reactions
+        messages[convId] = list
+    }
+
     func retry(_ message: Message) async {
         guard message.isLocal, message.isFailed else { return }
         if message.isVoice {

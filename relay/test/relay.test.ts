@@ -269,7 +269,7 @@ describe("ingest + sync", () => {
     await waitFor(() => pushes.some((p) => String(p.body.aps.alert.body).startsWith("reacted ❤️")));
     const { body } = await j(`/v1/conversations/u_${ALICE.uuid}/messages`);
     const mine = body.messages.find((x: any) => x.id === `self:${ts}`);
-    expect(mine.reactions).toEqual([{ emoji: "❤️", authorName: "Alice Smith" }]);
+    expect(mine.reactions).toEqual([{ emoji: "❤️", authorName: "Alice Smith", mine: false }]);
   });
 
   test("read sync from the phone clears unread and sends a silent clear to every device", async () => {
@@ -468,6 +468,108 @@ describe("sending", () => {
     await Bun.sleep(120);
     // The watch clears its own notifications for this path. The relay must not also push.
     expect(pushes.length).toBe(pushesBefore);
+  });
+});
+
+describe("reactions", () => {
+  const groupConvId = () => "g_" + GROUP.id.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+  test("adding a reaction sends sendReaction, stores it, and syncs it", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "hold?"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const beforeSeq = ctx.store.getMessage(msgId)!.seq;
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "❤️" } });
+    expect(r.status).toBe(200);
+    const call = mock.callsOf("sendReaction").at(-1)!;
+    expect(call.params).toMatchObject({
+      account: SELF.number,
+      recipient: ALICE.uuid,
+      emoji: "❤️",
+      targetAuthor: ALICE.uuid,
+      targetTimestamp: ts,
+    });
+    expect(call.params.remove).toBeUndefined();
+    expect(call.params.groupId).toBeUndefined();
+    expect(ctx.store.getReaction(msgId, "self")).toMatchObject({ emoji: "❤️" });
+    expect(r.body.message.reactions).toEqual([{ emoji: "❤️", authorName: "You", mine: true }]);
+    const sync = await j(`/v1/sync?cursor=${beforeSeq}`);
+    expect(sync.body.messages.find((m: any) => m.id === msgId).reactions).toEqual([{ emoji: "❤️", authorName: "You", mine: true }]);
+
+    // Sending the same emoji again does not remove it. A different emoji replaces ours.
+    const again = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "❤️" } });
+    expect(again.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params.remove).toBeUndefined();
+    expect(ctx.store.getReaction(msgId, "self")!.emoji).toBe("❤️");
+    const replaced = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "👍" } });
+    expect(replaced.status).toBe(200);
+    expect(ctx.db.query("SELECT author, emoji FROM reactions WHERE msg_id = ? AND author = 'self'").all(msgId)).toEqual([{ author: "self", emoji: "👍" }]);
+  });
+
+  test("remove sends the remove flag and deletes the stored reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "remove me"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😂" } });
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😂", remove: true } });
+    expect(r.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toMatchObject({
+      recipient: ALICE.uuid,
+      emoji: "😂",
+      targetAuthor: ALICE.uuid,
+      targetTimestamp: ts,
+      remove: true,
+    });
+    expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+    expect(r.body.message.reactions).toEqual([]);
+  });
+
+  test("group reactions use groupId and the message author", async () => {
+    const ts = nextTs();
+    mock.emit(groupText(BOB, ts, "beta?"));
+    const msgId = `${BOB.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    const convId = groupConvId();
+    const r = await j(`/v1/conversations/${convId}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😮" } });
+    expect(r.status).toBe(200);
+    const params = mock.callsOf("sendReaction").at(-1)!.params;
+    expect(params).toMatchObject({ groupId: GROUP.id, emoji: "😮", targetAuthor: BOB.uuid, targetTimestamp: ts });
+    expect(params.recipient).toBeUndefined();
+    expect(ctx.store.getReaction(msgId, "self")!.emoji).toBe("😮");
+    expect(r.body.message.reactions).toEqual([{ emoji: "😮", authorName: "You", mine: true }]);
+  });
+
+  test("reacting to your own message uses the account ACI as targetAuthor", async () => {
+    const sent = await j(`/v1/conversations/u_${ALICE.uuid}/messages`, { method: "POST", json: { text: "own target" } });
+    expect(sent.status).toBe(201);
+    const msgId = sent.body.message.id as string;
+    const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "🙏" } });
+    expect(r.status).toBe(200);
+    expect(mock.callsOf("sendReaction").at(-1)!.params).toMatchObject({
+      recipient: ALICE.uuid,
+      emoji: "🙏",
+      targetAuthor: SELF.aci,
+      targetTimestamp: sent.body.message.ts,
+    });
+    expect(r.body.message.reactions).toEqual([{ emoji: "🙏", authorName: "You", mine: true }]);
+  });
+
+  test("a failed RPC stores no reaction", async () => {
+    const ts = nextTs();
+    mock.emit(text(ALICE, ts, "nope"));
+    const msgId = `${ALICE.uuid}:${ts}`;
+    await waitFor(() => !!ctx.store.getMessage(msgId));
+    mock.failSend = { code: -1, message: "Failed to send reaction" };
+    try {
+      const r = await j(`/v1/conversations/u_${ALICE.uuid}/messages/${msgId}/reaction`, { method: "POST", json: { emoji: "😢" } });
+      expect(r.status).toBe(502);
+      expect(ctx.store.getReaction(msgId, "self")).toBeNull();
+      expect((ctx.db.query("SELECT COUNT(*) AS n FROM reactions WHERE msg_id = ?").get(msgId) as any).n).toBe(0);
+    } finally {
+      mock.failSend = null;
+    }
   });
 });
 

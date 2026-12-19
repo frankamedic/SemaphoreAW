@@ -34,7 +34,19 @@ function friendlySignalError(e: unknown): string {
   return "Couldn't reach signal-cli on the Mac.";
 }
 
-/** Everything the watch can make happen on Signal: send text/voice, read receipts, new chats. */
+/** One grapheme cluster. Signal reactions are a single emoji; `❤️` counts as one. */
+function singleEmoji(input: string): string {
+  const emoji = input.trim();
+  if (!emoji) throw new HttpError(400, "emoji is required");
+  const graphemes =
+    typeof Intl !== "undefined" && "Segmenter" in Intl
+      ? [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(emoji)]
+      : [...emoji];
+  if (graphemes.length !== 1) throw new HttpError(400, "emoji must be a single emoji");
+  return emoji;
+}
+
+/** Everything the watch can make happen on Signal: send text/voice, reactions, read receipts, new chats. */
 export class Outbox {
   private inflight = new Map<string, Promise<MessageDTO>>();
 
@@ -148,6 +160,35 @@ export class Outbox {
       });
       return this.store.messageDTOs([this.store.getMessage(id)!])[0];
     });
+  }
+
+  /**
+   * Send or remove our reaction. signal-cli does not toggle: `remove` must be set to take one off.
+   * The RPC runs first; the row is written only after it succeeds, so a failure leaves no reaction.
+   */
+  async sendReaction(convId: string, msgId: string, emoji: string, remove: boolean): Promise<MessageDTO> {
+    const conv = this.conv(convId);
+    const msg = this.store.getMessage(msgId);
+    if (!msg || msg.conv_id !== conv.id) throw new HttpError(404, "Message not found");
+    if (msg.deleted) throw new HttpError(400, "That message was deleted");
+    const glyph = singleEmoji(emoji);
+    const targetAuthor = msg.author === "self" ? (this.store.selfUuid ?? this.store.selfNumber) : msg.author;
+    if (!targetAuthor || targetAuthor === "unknown") throw new HttpError(400, "Can't react to this message");
+    let res: { timestamp: number };
+    try {
+      res = await this.signal.sendReaction({
+        ...this.target(conv),
+        emoji: glyph,
+        targetAuthor,
+        targetTimestamp: msg.ts,
+        remove,
+      });
+    } catch (e) {
+      log.warn("reaction failed", { conv: conv.id, err: errMsg(e) });
+      throw new HttpError(502, friendlySignalError(e));
+    }
+    this.store.setReaction(msg.id, "self", glyph, res.timestamp, remove);
+    return this.store.messageDTOs([this.store.getMessage(msg.id)!])[0];
   }
 
   /**

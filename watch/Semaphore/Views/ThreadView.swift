@@ -46,12 +46,12 @@ struct ThreadView: View {
                             .padding(.vertical, 8)
                     }
                     ForEach(thread) { message in
-                        MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
-                            .id(message.id)
-                            .contentShape(Rectangle())
-                            .onTapGesture { tapped(message) }
+                        messageRow(message)
                     }
-                    ComposeBar(conversationId: conversationId, quoting: $quoting, showVoice: $showVoice)
+                    if let error = store.lastError {
+                        ErrorBanner(text: error) { store.lastError = nil }
+                    }
+                    ComposeBar(conversationId: conversationId, quoting: $quoting)
                         .id("compose")
                         .padding(.top, 4)
                 }
@@ -102,6 +102,40 @@ struct ThreadView: View {
                 store.visibleConversationId = nil
             }
             VoicePlayer.shared.stop()
+        }
+    }
+
+    /// Signal iOS quick reactions. A custom emoji picker is not offered.
+    private static let reactionEmojis = ["❤️", "👍", "👎", "😂", "😮", "😢", "🙏"]
+
+    /// System long-press menu. A custom long-press gesture would compete with scrolling.
+    @ViewBuilder
+    private func messageRow(_ message: Message) -> some View {
+        let bubble = MessageBubble(message: message, showSender: conversation?.isGroup ?? false)
+            .id(message.id)
+            .contentShape(Rectangle())
+        if canReact(message) {
+            bubble
+                .contextMenu { reactionMenu(message) }
+                .onTapGesture { tapped(message) }
+        } else {
+            bubble
+                .onTapGesture { tapped(message) }
+        }
+    }
+
+    private func canReact(_ message: Message) -> Bool {
+        !message.deleted && !message.isLocal && !message.isSending
+    }
+
+    @ViewBuilder
+    private func reactionMenu(_ message: Message) -> some View {
+        ForEach(Self.reactionEmojis, id: \.self) { emoji in
+            Button {
+                Task { await store.react(emoji, to: message) }
+            } label: {
+                Text(message.mineReaction == emoji ? "\(emoji) Remove" : emoji)
+            }
         }
     }
 

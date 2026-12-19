@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// Bottom of a thread: dictation/Scribble/keyboard field, quick replies, voice button.
+/// Bottom of a thread: dictation/Scribble/keyboard field and quick replies.
 struct ComposeBar: View {
     let conversationId: String
     @Binding var quoting: Message?
-    @Binding var showVoice: Bool
 
     @Environment(AppStore.self) private var store
     @State private var draft = ""
@@ -60,13 +59,6 @@ struct ComposeBar: View {
                         .buttonStyle(.plain)
                     }
                 }
-            }
-
-            Button {
-                showVoice = true
-            } label: {
-                Label("Voice message", systemImage: "mic.fill")
-                    .frame(maxWidth: .infinity)
             }
         }
     }

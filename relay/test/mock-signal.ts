@@ -140,6 +140,17 @@ export class MockSignalCli {
       case "sendReceipt":
         this.needAccount(params);
         return { timestamp: ++this.nextTimestamp, results: [] };
+      case "sendReaction": {
+        this.needAccount(params);
+        if (this.failSend) throw Object.assign(new Error(this.failSend.message), { code: this.failSend.code });
+        if (!params.emoji || params.targetTimestamp == null || !params.targetAuthor) {
+          throw Object.assign(new Error("emoji, targetAuthor and targetTimestamp are required"), { code: -32602 });
+        }
+        if (!params.recipient && !params.groupId && !params.noteToSelf) {
+          throw Object.assign(new Error("recipient, groupId, or noteToSelf required"), { code: -32602 });
+        }
+        return { timestamp: ++this.nextTimestamp, results: [] };
+      }
       case "listContacts":
         this.needAccount(params);
         return this.contacts;
