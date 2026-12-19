@@ -153,3 +153,10 @@ struct APIErrorBody: Codable {
 struct OKResponse: Codable {
     var ok: Bool
 }
+
+struct ReadResult: Codable {
+    var ok: Bool
+    var marked: Int
+    /// Newest incoming message the relay marked read. Newer notifications stay.
+    var readThroughTs: Int64?
+}

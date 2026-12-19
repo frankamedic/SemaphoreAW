@@ -80,8 +80,8 @@ final class RelayClient: @unchecked Sendable {
         return try decode(MessageEnvelope.self, from: respData).message
     }
 
-    func markRead(convId: String) async throws {
-        let _: OKResponse = try await post("/v1/conversations/\(seg(convId))/read", json: [String: String]())
+    func markRead(convId: String) async throws -> ReadResult {
+        try await post("/v1/conversations/\(seg(convId))/read", json: [String: String]())
     }
 
     func setMuted(convId: String, muted: Bool) async throws -> Conversation {

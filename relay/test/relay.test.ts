@@ -52,6 +52,21 @@ async function waitFor(fn: () => boolean | Promise<boolean>, ms = 3000, label = 
   throw new Error(`timed out waiting for ${label}`);
 }
 
+function expectClear(p: PushReq, convId: string, readThroughTs: number) {
+  expect(p.headers["apns-push-type"]).toBe("background");
+  expect(p.headers["apns-priority"]).toBe("5");
+  expect(p.headers["apns-topic"]).toBe("com.example.semaphore.watchkitapp");
+  expect(String(p.headers.authorization)).toStartWith("bearer ");
+  expect(p.headers["apns-collapse-id"]).toBe(crypto.createHash("sha1").update(`clear:${convId}`).digest("hex"));
+  expect(p.body.aps.alert).toBeUndefined();
+  expect(p.body.aps.sound).toBeUndefined();
+  expect(p.body.aps["content-available"]).toBe(1);
+  expect(p.body.aps["thread-id"]).toBe(convId);
+  expect(p.body.intent).toBe("clear-notifications");
+  expect(p.body.convId).toBe(convId);
+  expect(p.body.readThroughTs).toBe(readThroughTs);
+}
+
 function req(path: string, init: RequestInit & { json?: unknown } = {}, token: string | null = TOKEN) {
   const headers = new Headers(init.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -175,11 +190,13 @@ describe("ingest + sync", () => {
     const p = pushes.at(-1)!;
     expect(p.headers["apns-topic"]).toBe("com.example.semaphore.watchkitapp");
     expect(p.headers["apns-push-type"]).toBe("alert");
+    expect(p.headers["apns-priority"]).toBe("10");
     expect(String(p.headers.authorization)).toStartWith("bearer ");
     expect(p.headers["apns-collapse-id"]).toHaveLength(40);
     expect(p.body.aps.alert).toEqual({ title: "Alice Smith", body: "Climbing at 6?" });
     expect(p.body.aps["thread-id"]).toBe(`u_${ALICE.uuid}`);
     expect(p.body.convId).toBe(`u_${ALICE.uuid}`);
+    expect(p.body.msgTs).toBe(aliceTs);
   });
 
   test("full sync returns conversations + recent messages", async () => {
@@ -243,6 +260,8 @@ describe("ingest + sync", () => {
     await waitFor(() => ctx.store.getMessage(`self:${ts}`)!.status === "read");
     await Bun.sleep(80);
     expect(ctx.store.getMessage(`self:${ts}`)!.status).toBe("read");
+    // The other party reading our outgoing message is not a reason to clear watch notifications.
+    expect(pushes.length).toBe(before);
 
     // reaction to your message → stored + push
     mock.emit(reaction(ALICE, nextTs(), "❤️", { uuid: SELF.aci, number: SELF.number }, ts));
@@ -253,11 +272,67 @@ describe("ingest + sync", () => {
     expect(mine.reactions).toEqual([{ emoji: "❤️", authorName: "Alice Smith" }]);
   });
 
-  test("read sync from the phone clears unread", async () => {
+  test("read sync from the phone clears unread and sends a silent clear to every device", async () => {
     expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(1);
-    mock.emit(readSync(nextTs(), ALICE, aliceTs));
-    await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 0);
-    expect(ctx.store.getMessage(`${ALICE.uuid}:${aliceTs}`)!.status).toBe("read");
+    const before = pushes.length;
+    const second = "cd".repeat(32);
+    ctx.store.upsertDevice(second, "production");
+    try {
+      mock.emit(readSync(nextTs(), ALICE, aliceTs));
+      await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 0);
+      expect(ctx.store.getMessage(`${ALICE.uuid}:${aliceTs}`)!.status).toBe("read");
+      await waitFor(() => pushes.length >= before + 2, 3000, "clear pushes");
+      const clears = pushes.slice(before);
+      expect(clears).toHaveLength(2);
+      const tokens = clears.map((p) => String(p.headers[":path"]).split("/").pop()).sort();
+      expect(tokens).toEqual(["ab".repeat(32), second].sort());
+      for (const p of clears) expectClear(p, `u_${ALICE.uuid}`, aliceTs);
+    } finally {
+      ctx.store.removeDevice(second);
+    }
+  });
+
+  test("a partial read sync clears only through that message and does not send a new alert", async () => {
+    const older = nextTs();
+    const newer = nextTs();
+    mock.emit(text(ALICE, older, "first"));
+    mock.emit(text(ALICE, newer, "second"));
+    await waitFor(() => ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count === 2);
+    await waitFor(() => pushes.some((p) => p.body.msgTs === newer && p.headers["apns-push-type"] === "alert"));
+    const newerAlert = pushes.find((p) => p.body.msgTs === newer && p.headers["apns-push-type"] === "alert")!;
+    expect(newerAlert.body.aps.alert.body).toBe("second");
+    expect(newerAlert.body.aps["thread-id"]).toBe(`u_${ALICE.uuid}`);
+    const before = pushes.length;
+    mock.emit(readSync(nextTs(), ALICE, older));
+    await waitFor(() => pushes.slice(before).some((p) => p.body.intent === "clear-notifications"), 3000, "partial clear");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${older}`)!.status).toBe("read");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${newer}`)!.status).toBe("received");
+    expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(1);
+    const added = pushes.slice(before);
+    expect(added.filter((p) => p.body.intent === "clear-notifications")).toHaveLength(1);
+    expectClear(added.find((p) => p.body.intent === "clear-notifications")!, `u_${ALICE.uuid}`, older);
+    expect(added.some((p) => p.headers["apns-push-type"] === "alert")).toBe(false);
+  });
+
+  test("one read sync covering two messages sends a single clear through the later timestamp", async () => {
+    const t1 = nextTs();
+    const t2 = nextTs();
+    mock.emit(text(ALICE, t1, "older note"));
+    mock.emit(text(ALICE, t2, "newer note"));
+    await waitFor(() => ctx.store.getMessage(`${ALICE.uuid}:${t2}`)?.status === "received");
+    await waitFor(() => pushes.some((p) => p.body.msgTs === t2 && p.headers["apns-push-type"] === "alert"));
+    const before = pushes.length;
+    const env = readSync(nextTs(), ALICE, t1);
+    env.syncMessage.readMessages.push({ sender: ALICE.number, senderNumber: ALICE.number, senderUuid: ALICE.uuid, timestamp: t2 });
+    mock.emit(env);
+    await waitFor(() => pushes.slice(before).some((p) => p.body.intent === "clear-notifications"), 3000, "coalesced clear");
+    const added = pushes.slice(before);
+    const clears = added.filter((p) => p.body.intent === "clear-notifications");
+    expect(clears).toHaveLength(1);
+    expectClear(clears[0]!, `u_${ALICE.uuid}`, t2);
+    expect(added.some((p) => p.headers["apns-push-type"] === "alert")).toBe(false);
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${t1}`)!.status).toBe("read");
+    expect(ctx.store.getMessage(`${ALICE.uuid}:${t2}`)!.status).toBe("read");
   });
 
   test("edits and remote deletes show up in sync", async () => {
@@ -304,6 +379,10 @@ describe("ingest + sync", () => {
     const ts = nextTs();
     mock.emit(text(BOB, ts, "quiet please"));
     await waitFor(() => !!ctx.store.getMessage(`${BOB.uuid}:${ts}`));
+    await Bun.sleep(150);
+    expect(pushes.length).toBe(before);
+    mock.emit(readSync(nextTs(), BOB, ts));
+    await waitFor(() => ctx.store.getMessage(`${BOB.uuid}:${ts}`)!.status === "read");
     await Bun.sleep(150);
     expect(pushes.length).toBe(before);
     await j(`/v1/conversations/u_${BOB.uuid}/mute`, { method: "POST", json: { muted: false } });
@@ -375,14 +454,20 @@ describe("sending", () => {
     mock.emit(text(ALICE, t1, "one"));
     mock.emit(text(ALICE, t2, "two"));
     await waitFor(() => !!ctx.store.getMessage(`${ALICE.uuid}:${t2}`));
+    await waitFor(() => pushes.some((p) => p.body.msgTs === t2 && p.headers["apns-push-type"] === "alert"));
     const before = mock.callsOf("sendReceipt").length;
+    const pushesBefore = pushes.length;
     const r = await j(`/v1/conversations/u_${ALICE.uuid}/read`, { method: "POST" });
     expect(r.body.marked).toBeGreaterThanOrEqual(2);
+    expect(r.body.readThroughTs).toBe(t2);
     await waitFor(() => mock.callsOf("sendReceipt").length > before);
     const call = mock.callsOf("sendReceipt").at(-1)!;
     expect(call.params).toMatchObject({ recipient: ALICE.uuid, type: "read" });
     expect(call.params.targetTimestamp).toEqual(expect.arrayContaining([t1, t2]));
     expect(ctx.store.getConv(`u_${ALICE.uuid}`)!.unread_count).toBe(0);
+    await Bun.sleep(120);
+    // The watch clears its own notifications for this path. The relay must not also push.
+    expect(pushes.length).toBe(pushesBefore);
   });
 });
 

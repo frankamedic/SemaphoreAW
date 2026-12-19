@@ -128,8 +128,8 @@ export function createApi(ctx: Context) {
   });
 
   app.post("/v1/conversations/:id/read", (c) => {
-    const { marked } = outbox.markRead(c.req.param("id"));
-    return c.json({ ok: true, marked });
+    const { marked, readThroughTs } = outbox.markRead(c.req.param("id"));
+    return c.json({ ok: true, marked, readThroughTs });
   });
 
   app.post("/v1/conversations/:id/mute", async (c) => {

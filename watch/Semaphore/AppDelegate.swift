@@ -46,6 +46,15 @@ final class AppDelegate: NSObject, WKApplicationDelegate {
         }
     }
 
+    /// Silent push (`content-available`, priority 5). watchOS does not guarantee this
+    /// runs: Low Power Mode, an off-wrist watch, a force-quit, or a burst of background
+    /// pushes can drop it. Sync reconciliation clears the same conversation on the next wake.
+    func didReceiveRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> WKBackgroundFetchResult {
+        await AppStore.shared.handleRemoteNotification(userInfo)
+        scheduleRefresh()
+        return .newData
+    }
+
     /// Keeps the local cache fresh roughly every 30 minutes; push notifications cover the urgent part.
     func scheduleRefresh() {
         WKApplication.shared().scheduleBackgroundRefresh(

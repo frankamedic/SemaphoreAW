@@ -150,8 +150,13 @@ export class Outbox {
     });
   }
 
-  /** Marks a conversation read locally, then sends read receipts (which also sync to your phone). */
-  markRead(convId: string): { marked: number; done: Promise<void> } {
+  /**
+   * Marks a conversation read locally, then sends read receipts (which also sync to the phone).
+   * Does not send a clear push: the watch that called this removes its own notifications.
+   * `readThroughTs` is the newest incoming message that was marked, so a notification
+   * for anything later is left alone.
+   */
+  markRead(convId: string): { marked: number; readThroughTs: number | null; done: Promise<void> } {
     this.conv(convId);
     const rows = this.store.markConversationRead(convId);
     const byAuthor = new Map<string, number[]>();
@@ -170,7 +175,8 @@ export class Outbox {
         }
       }
     })();
-    return { marked: rows.length, done };
+    const readThroughTs = rows.reduce((max, r) => (r.ts > max ? r.ts : max), 0);
+    return { marked: rows.length, readThroughTs: rows.length ? readThroughTs : null, done };
   }
 
   async createConversation(input: { recipient?: string | null; groupId?: string | null }): Promise<ConvRow> {

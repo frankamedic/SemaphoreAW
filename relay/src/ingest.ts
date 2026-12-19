@@ -96,6 +96,7 @@ export class Ingestor {
           body: this.opts.pushPreview ? (conv.type === "group" ? `${senderName}: ${preview}` : preview) : "New message",
           threadId: conv.id,
           category: "MESSAGE",
+          msgTs: dm.timestamp,
           data: { convId: conv.id, msgId: id },
         },
         { collapseId: id },
@@ -121,6 +122,8 @@ export class Ingestor {
           body: this.opts.pushPreview ? `${conv.type === "group" ? senderName + " " : ""}reacted ${r.emoji} to ${snippet}` : "New reaction",
           threadId: conv.id,
           category: "MESSAGE",
+          // The reaction's own timestamp, not the target message, so an older read-clear cannot eat it.
+          msgTs: ts,
           data: { convId: conv.id, msgId: targetId },
         },
         { collapseId: `${targetId}:r:${author}` },
@@ -143,10 +146,17 @@ export class Ingestor {
   private onSync(sm: any) {
     if (sm.sentMessage) this.onSent(sm.sentMessage);
     if (Array.isArray(sm.readMessages)) {
+      // One silent clear per conversation. Several read receipts in a single sync
+      // share the newest timestamp so we do not wake the watch once per message.
+      const readThrough = new Map<string, number>();
       for (const r of sm.readMessages) {
         const author = this.store.authorKey(r.senderUuid, r.senderNumber ?? r.sender);
-        this.store.applyReadSync(author, r.timestamp);
+        const applied = this.store.applyReadSync(author, r.timestamp);
+        if (!applied || applied.unreadAfter >= applied.unreadBefore) continue;
+        const prev = readThrough.get(applied.convId);
+        if (prev == null || applied.readThroughTs > prev) readThrough.set(applied.convId, applied.readThroughTs);
       }
+      for (const [convId, readThroughTs] of readThrough) this.pushClear(convId, readThroughTs);
     }
     if (sm.type === "CONTACTS_SYNC" || sm.type === "GROUPS_SYNC" || sm.blockedNumbers || sm.blockedGroupIds) this.hooks.onDirectorySync?.();
   }
@@ -193,8 +203,18 @@ export class Ingestor {
   }
 
   private onReceipt(r: any) {
+    // Receipts update outgoing status (the other party read us). They do not clear
+    // notifications for incoming messages; that comes from read syncs above.
     const type = r.isRead ? "read" : r.isViewed ? "viewed" : "delivered";
     if (Array.isArray(r.timestamps)) this.store.applyReceipt(r.timestamps, type);
+  }
+
+  /** Silent push so the watch can drop this conversation's delivered notifications. */
+  private pushClear(convId: string, readThroughTs: number) {
+    const conv = this.store.getConv(convId);
+    // Muted chats never got an alert. Don't send a clear for them either.
+    if (!conv || conv.muted) return;
+    void this.notifier.clearNotifications({ convId, readThroughTs }).catch((e) => log.warn("clear push failed", { err: String(e) }));
   }
 
   // ---------- helpers ----------
