@@ -15,6 +15,10 @@ final class VoicePlayer {
 
     @ObservationIgnored private var player: AVAudioPlayer?
     @ObservationIgnored private var timer: Timer?
+    /// True only while this player holds the audio session. Deactivating a session we never
+    /// activated still notifies other audio clients, which knocks system dictation out of
+    /// voice mode when the thread disappears behind the text-input screen.
+    @ObservationIgnored private var sessionActive = false
     private let delegate = PlayerDelegate()
 
     init() {
@@ -42,11 +46,13 @@ final class VoicePlayer {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
+            sessionActive = true
             let p = try AVAudioPlayer(contentsOf: url)
             p.delegate = delegate
             p.prepareToPlay()
             guard p.play() else {
                 errorMessage = "Couldn't play this voice message."
+                releaseSession()
                 return
             }
             player = p
@@ -55,8 +61,10 @@ final class VoicePlayer {
             errorMessage = nil
             startTimer()
         } catch is CancellationError {
+            releaseSession()
         } catch {
             errorMessage = "Couldn't play: \(error.localizedDescription)"
+            releaseSession()
         }
     }
 
@@ -67,6 +75,12 @@ final class VoicePlayer {
         player = nil
         playingId = nil
         progress = 0
+        releaseSession()
+    }
+
+    private func releaseSession() {
+        guard sessionActive else { return }
+        sessionActive = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
